@@ -128,6 +128,20 @@ export async function retryFailedRecords(model?: string): Promise<{ started: num
   return handleJson<{ started: number }>(res);
 }
 
+export async function verifyManufacturers(
+  model?: string,
+  onlyUnverified = false
+): Promise<{ started: number }> {
+  const qs = new URLSearchParams();
+  if (model) qs.set("model", model);
+  if (onlyUnverified) qs.set("only_unverified", "true");
+  const query = qs.toString();
+  const res = await fetch(`/api/records/verify-manufacturers${query ? `?${query}` : ""}`, {
+    method: "POST",
+  });
+  return handleJson<{ started: number }>(res);
+}
+
 export async function deleteRecord(id: number): Promise<void> {
   const res = await fetch(`/api/records/${id}`, { method: "DELETE" });
   await handleJson<{ deleted: boolean }>(res);

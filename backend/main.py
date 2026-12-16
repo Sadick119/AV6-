@@ -115,7 +115,7 @@ def list_records(
 
 
 _background_tasks: set[asyncio.Task[None]] = set()
-_EXTRACTION_SEMAPHORE = asyncio.Semaphore(8)
+_EXTRACTION_SEMAPHORE = asyncio.Semaphore(3)
 
 
 def _track_background_task(coro) -> None:
@@ -319,6 +319,86 @@ async def retry_failed_records(model: Optional[str] = Query(default=None)) -> di
         )
         started += 1
     return {"started": started}
+
+
+async def _run_manufacturer_verification(
+    record: ProductRecord,
+    model: Optional[str],
+) -> None:
+    async with _EXTRACTION_SEMAPHORE:
+        try:
+            verified_mfg, confident, note = await asyncio.to_thread(
+                extractor.verify_manufacturer_with_search,
+                product_name=record.product_name,
+                printed_manufacturer=record.product_manufacturer,
+                printed_confident=False,
+                printed_note=record.manufacturer_confidence_note,
+                extra_details=record.extra_details,
+                model=model,
+            )
+            db.apply_extraction_result(
+                record.id,
+                product_name=record.product_name,
+                packaging_type=record.packaging_type,
+                conversion_setup=record.conversion_setup,
+                product_manufacturer=verified_mfg,
+                manufacturer_confident=confident,
+                manufacturer_confidence_note=note,
+                product_quantity=record.product_quantity,
+                extra_details=record.extra_details,
+                overall_confidence=record.overall_confidence,
+                extraction_status="extracted",
+                extraction_error=None,
+                model_used=(model or record.model_used or extractor.get_default_model()),
+            )
+        except Exception as exc:
+            db.apply_extraction_result(
+                record.id,
+                product_name=record.product_name,
+                packaging_type=record.packaging_type,
+                conversion_setup=record.conversion_setup,
+                product_manufacturer="UNKNOWN",
+                manufacturer_confident=False,
+                manufacturer_confidence_note=f"Verification failed: {exc}",
+                product_quantity=record.product_quantity,
+                extra_details=record.extra_details,
+                overall_confidence=record.overall_confidence,
+                extraction_status="extracted",
+                extraction_error=None,
+                model_used=(model or record.model_used or extractor.get_default_model()),
+            )
+
+
+@app.post("/api/records/verify-manufacturers")
+async def verify_all_manufacturers(
+    model: Optional[str] = Query(default=None),
+    only_unverified: bool = Query(default=False),
+) -> dict[str, int]:
+    chosen_model = (model or extractor.get_default_model()).strip()
+    targets = [
+        r
+        for r in db.list_records()
+        if r.product_name.strip()
+        and (not only_unverified or not r.manufacturer_confident or r.product_manufacturer in ("", "UNKNOWN"))
+    ]
+    for rec in targets:
+        db.apply_extraction_result(
+            rec.id,
+            product_name=rec.product_name,
+            packaging_type=rec.packaging_type,
+            conversion_setup=rec.conversion_setup,
+            product_manufacturer=rec.product_manufacturer,
+            manufacturer_confident=rec.manufacturer_confident,
+            manufacturer_confidence_note="Verifying manufacturer via web search...",
+            product_quantity=rec.product_quantity,
+            extra_details=rec.extra_details,
+            overall_confidence=rec.overall_confidence,
+            extraction_status="extracting",
+            extraction_error=None,
+            model_used=chosen_model,
+        )
+        _track_background_task(_run_manufacturer_verification(rec, chosen_model))
+    return {"started": len(targets)}
 
 
 @app.post("/api/records/bulk-staff")

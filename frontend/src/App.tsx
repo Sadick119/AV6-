@@ -32,6 +32,7 @@ import {
   saveSettings,
   updateRecord,
   uploadPhotos,
+  verifyManufacturers,
 } from "./api";
 import type { HealthInfo, ProductRecord, ProductRecordUpdate, StaffStatus } from "./types";
 
@@ -379,6 +380,20 @@ export function App() {
       );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to remove duplicates.");
+    }
+  };
+
+  const handleVerifyManufacturers = async () => {
+    try {
+      const { started } = await verifyManufacturers(selectedModel, false);
+      await loadAll(true);
+      if (started > 0) {
+        setInfoBanner(
+          `Running web search verification for ${started} item(s). Any unknown manufacturer will be marked UNKNOWN.`
+        );
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to start manufacturer verification.");
     }
   };
 
@@ -795,6 +810,17 @@ export function App() {
                 </select>
               )}
 
+              {records.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleVerifyManufacturers()}
+                  title="Search online to verify every product's manufacturer (marks unknown if unverified)"
+                >
+                  <Sparkles size={13} /> Verify Manufacturers
+                </button>
+              )}
+
               {records.length > 1 && (
                 <button
                   type="button"
@@ -1064,23 +1090,35 @@ function ProductRow({
       <td>
         <input
           className="inline-input"
-          style={{ minWidth: 150, textTransform: "uppercase" }}
+          style={{
+            minWidth: 150,
+            textTransform: "uppercase",
+            background:
+              !record.manufacturer_confident || record.product_manufacturer === "UNKNOWN"
+                ? "#fffbeb"
+                : undefined,
+            fontWeight:
+              record.product_manufacturer === "UNKNOWN" ? 700 : undefined,
+            color:
+              record.product_manufacturer === "UNKNOWN" ? "#92400e" : undefined,
+          }}
           value={draftMfg}
-          placeholder="MANUFACTURER..."
+          placeholder="UNKNOWN"
           onChange={(e) => setDraftMfg(e.target.value)}
           onBlur={() => commitIfChanged("product_manufacturer", draftMfg, record.product_manufacturer)}
         />
         <div style={{ marginTop: 4 }}>
-          {record.manufacturer_confident ? (
+          {record.manufacturer_confident && record.product_manufacturer !== "UNKNOWN" ? (
             <span className="badge badge-green" title={record.manufacturer_confidence_note}>
-              Confident
+              Verified
             </span>
           ) : (
             <span
               className="badge badge-amber"
-              title={record.manufacturer_confidence_note || "Verify manufacturer name on label"}
+              title={record.manufacturer_confidence_note || "Unknown / unverified manufacturer"}
             >
-              <AlertTriangle size={11} /> Not Confident
+              <AlertTriangle size={11} />{" "}
+              {record.product_manufacturer === "UNKNOWN" ? "UNKNOWN — Verify" : "Not Confident"}
             </span>
           )}
         </div>

@@ -270,7 +270,7 @@ def test_extractor_interactions_payload(tmp_path: Path) -> None:
         interactions = FakeInteractions()
 
     result, used_model = extractor.extract_product_from_image(
-        img_path, model="gemini-3.5-flash-lite", client=FakeClient()
+        img_path, model="gemini-3.5-flash-lite", client=FakeClient(), verify_search=False
     )
     assert used_model == "gemini-3.5-flash-lite"
     assert result.product_name == "PARACETAMOL 500MG"
@@ -282,3 +282,61 @@ def test_extractor_interactions_payload(tmp_path: Path) -> None:
     assert captured["generation_config"]["thinking_level"] == "minimal"
     assert captured["input"][1]["type"] == "image"
     assert captured["input"][1]["resolution"] == "medium"
+
+
+def test_manufacturer_search_verification_never_guesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor._MFG_VERIFY_CACHE.clear()
+    monkeypatch.setattr(
+        extractor,
+        "search_web_snippets",
+        lambda q, max_results=5: [
+            "Lexta Ghana Limited, manufacturers of Yazz sanitary pads..."
+        ],
+    )
+
+    class FakeResp:
+        def __init__(self, text: str) -> None:
+            self.output_text = text
+
+    class FakeClientVerified:
+        class interactions:
+            @staticmethod
+            def create(**kwargs):
+                return FakeResp(
+                    '{"verified": true, "manufacturer": "LEXTA GHANA LIMITED", "note": "Confirmed Lexta Ghana Limited"}'
+                )
+
+    mfg, conf, note = extractor.verify_manufacturer_with_search(
+        product_name="YAZZ HEAVY FLOW SANITARY PAD 12S",
+        printed_manufacturer="UNKNOWN",
+        printed_confident=False,
+        printed_note="",
+        client=FakeClientVerified(),
+    )
+    assert mfg == "LEXTA GHANA LIMITED"
+    assert conf is True
+    assert "Lexta Ghana Limited" in note
+
+    # When search cannot verify and label didn't print manufacturer, must return UNKNOWN
+    extractor._MFG_VERIFY_CACHE.clear()
+
+    class FakeClientUnverified:
+        class interactions:
+            @staticmethod
+            def create(**kwargs):
+                return FakeResp(
+                    '{"verified": false, "manufacturer": "UNKNOWN", "note": "No clear manufacturer in search results"}'
+                )
+
+    mfg2, conf2, note2 = extractor.verify_manufacturer_with_search(
+        product_name="OBSCURE BRAND CREAM 50G",
+        printed_manufacturer="UNKNOWN",
+        printed_confident=False,
+        printed_note="",
+        client=FakeClientUnverified(),
+    )
+    assert mfg2 == "UNKNOWN"
+    assert conf2 is False
+    assert "No clear manufacturer" in note2
