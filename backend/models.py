@@ -90,7 +90,7 @@ class ProductRecord(BaseModel):
     staff_status: Literal["pending", "verified", "needs_reshoot"] = "pending"
     extra_details: str = ""
     overall_confidence: Literal["high", "medium", "low"] = "low"
-    extraction_status: Literal["extracted", "failed", "manual"] = "extracted"
+    extraction_status: Literal["extracting", "extracted", "failed", "manual"] = "extracted"
     extraction_error: Optional[str] = None
     model_used: str = ""
     created_at: str

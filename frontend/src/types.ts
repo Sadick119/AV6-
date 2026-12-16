@@ -19,7 +19,7 @@ export interface ProductRecord {
   staff_status: StaffStatus;
   extra_details: string;
   overall_confidence: ConfidenceLevel;
-  extraction_status: "extracted" | "failed" | "manual";
+  extraction_status: "extracting" | "extracted" | "failed" | "manual";
   extraction_error: string | null;
   model_used: string;
   created_at: string;

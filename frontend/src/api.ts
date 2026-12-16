@@ -110,6 +110,14 @@ export async function reextractRecord(
   return handleJson<ProductRecord>(res);
 }
 
+export async function retryFailedRecords(model?: string): Promise<{ started: number }> {
+  const qs = model ? `?model=${encodeURIComponent(model)}` : "";
+  const res = await fetch(`/api/records/retry-failed${qs}`, {
+    method: "POST",
+  });
+  return handleJson<{ started: number }>(res);
+}
+
 export async function deleteRecord(id: number): Promise<void> {
   const res = await fetch(`/api/records/${id}`, { method: "DELETE" });
   await handleJson<{ deleted: boolean }>(res);

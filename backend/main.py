@@ -113,6 +113,63 @@ def list_records(
     )
 
 
+_background_tasks: set[asyncio.Task[None]] = set()
+_EXTRACTION_SEMAPHORE = asyncio.Semaphore(8)
+
+
+def _track_background_task(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def _run_background_extraction(
+    record_id: int,
+    image_path: Path,
+    model: Optional[str],
+    high_detail: bool = False,
+) -> None:
+    async with _EXTRACTION_SEMAPHORE:
+        try:
+            extracted, used_model = await asyncio.to_thread(
+                extractor.extract_product_from_image,
+                image_path,
+                model=model,
+                high_detail=high_detail,
+            )
+            db.apply_extraction_result(
+                record_id,
+                product_name=extracted.product_name,
+                packaging_type=extracted.packaging_type,
+                conversion_setup=extracted.conversion_setup,
+                product_manufacturer=extracted.product_manufacturer,
+                manufacturer_confident=extracted.manufacturer_confident,
+                manufacturer_confidence_note=extracted.manufacturer_confidence_note,
+                product_quantity=extracted.product_quantity,
+                extra_details=extracted.extra_details,
+                overall_confidence=extracted.overall_confidence,
+                extraction_status="extracted",
+                extraction_error=None,
+                model_used=used_model,
+            )
+        except Exception as exc:
+            db.apply_extraction_result(
+                record_id,
+                product_name="",
+                packaging_type="",
+                conversion_setup="",
+                product_manufacturer="",
+                manufacturer_confident=False,
+                manufacturer_confidence_note="Extraction failed — verify manually or retry",
+                product_quantity="",
+                extra_details="",
+                overall_confidence="low",
+                extraction_status="failed",
+                extraction_error=str(exc),
+                model_used=(model or extractor.get_default_model()),
+            )
+
+
 @app.post("/api/records/upload", response_model=list[ProductRecord])
 async def upload_and_extract(
     files: list[UploadFile] = File(...),
@@ -122,6 +179,7 @@ async def upload_and_extract(
     default_staff_name: str = Form(default=""),
     model: Optional[str] = Form(default=None),
     auto_extract: bool = Form(default=True),
+    background: bool = Form(default=True),
 ) -> list[ProductRecord]:
     if not files:
         raise HTTPException(status_code=400, detail="No image files uploaded.")
@@ -137,10 +195,13 @@ async def upload_and_extract(
 
     start_seq = db.get_next_sequence_number()
     uploads_path = db.get_uploads_dir()
-    semaphore = asyncio.Semaphore(4)
     staff_prefill = default_staff_name.strip().upper()
+    chosen_model = (model or extractor.get_default_model()).strip()
 
-    async def process_one(idx: int, upload: UploadFile) -> ProductRecord:
+    created_records: list[ProductRecord] = []
+    queued_jobs: list[tuple[int, Path]] = []
+
+    for idx, upload in enumerate(files):
         orig_name = upload.filename or f"photo_{idx + 1}.jpg"
         raw_bytes = await upload.read()
         if not raw_bytes:
@@ -157,7 +218,7 @@ async def upload_and_extract(
         photo_id = _safe_photo_id(custom_id, orig_name, start_seq + idx)
 
         if not auto_extract:
-            return db.create_record(
+            rec = db.create_record(
                 photo_id=photo_id,
                 original_filename=orig_name,
                 stored_filename=stored_filename,
@@ -166,51 +227,84 @@ async def upload_and_extract(
                 extraction_status="manual",
                 model_used="",
             )
+            created_records.append(rec)
+        elif background:
+            rec = db.create_record(
+                photo_id=photo_id,
+                original_filename=orig_name,
+                stored_filename=stored_filename,
+                batch_name=batch_name.strip(),
+                staff_data=staff_prefill,
+                extraction_status="extracting",
+                model_used=chosen_model,
+            )
+            created_records.append(rec)
+            queued_jobs.append((rec.id, dest_path))
+        else:
+            rec = db.create_record(
+                photo_id=photo_id,
+                original_filename=orig_name,
+                stored_filename=stored_filename,
+                batch_name=batch_name.strip(),
+                staff_data=staff_prefill,
+                extraction_status="extracting",
+                model_used=chosen_model,
+            )
+            created_records.append(rec)
+            queued_jobs.append((rec.id, dest_path))
 
-        async with semaphore:
-            try:
-                extracted, used_model = await asyncio.to_thread(
-                    extractor.extract_product_from_image,
-                    dest_path,
-                    model=model,
+    if auto_extract and queued_jobs:
+        if background:
+            for rec_id, dest_path in queued_jobs:
+                _track_background_task(
+                    _run_background_extraction(rec_id, dest_path, chosen_model, high_detail=False)
                 )
-                return db.create_record(
-                    photo_id=photo_id,
-                    original_filename=orig_name,
-                    stored_filename=stored_filename,
-                    batch_name=batch_name.strip(),
-                    product_name=extracted.product_name,
-                    packaging_type=extracted.packaging_type,
-                    purchase_unit=extracted.packaging_type,
-                    conversion_setup=extracted.conversion_setup,
-                    product_manufacturer=extracted.product_manufacturer,
-                    manufacturer_confident=extracted.manufacturer_confident,
-                    manufacturer_confidence_note=extracted.manufacturer_confidence_note,
-                    product_quantity=extracted.product_quantity,
-                    staff_data=staff_prefill,
-                    extra_details=extracted.extra_details,
-                    overall_confidence=extracted.overall_confidence,
-                    extraction_status="extracted",
-                    extraction_error=None,
-                    model_used=used_model,
+        else:
+            await asyncio.gather(
+                *(
+                    _run_background_extraction(rec_id, dest_path, chosen_model, high_detail=False)
+                    for rec_id, dest_path in queued_jobs
                 )
-            except Exception as exc:
-                return db.create_record(
-                    photo_id=photo_id,
-                    original_filename=orig_name,
-                    stored_filename=stored_filename,
-                    batch_name=batch_name.strip(),
-                    staff_data=staff_prefill,
-                    manufacturer_confident=False,
-                    manufacturer_confidence_note="Extraction failed — verify manually or retry",
-                    overall_confidence="low",
-                    extraction_status="failed",
-                    extraction_error=str(exc),
-                    model_used=(model or extractor.get_default_model()),
-                )
+            )
+            refreshed = [db.get_record_with_filename(r.id) for r in created_records]
+            return [pair[0] for pair in refreshed if pair is not None]
 
-    results = await asyncio.gather(*(process_one(i, f) for i, f in enumerate(files)))
-    return list(results)
+    return created_records
+
+
+@app.post("/api/records/retry-failed")
+async def retry_failed_records(model: Optional[str] = Query(default=None)) -> dict[str, int]:
+    failed = [r for r in db.list_records() if r.extraction_status == "failed"]
+    chosen_model = (model or extractor.get_default_model()).strip()
+    started = 0
+    for rec in failed:
+        found = db.get_record_with_filename(rec.id)
+        if not found:
+            continue
+        _, stored_filename = found
+        image_path = db.get_uploads_dir() / stored_filename
+        if not image_path.exists():
+            continue
+        db.apply_extraction_result(
+            rec.id,
+            product_name=rec.product_name,
+            packaging_type=rec.packaging_type,
+            conversion_setup=rec.conversion_setup,
+            product_manufacturer=rec.product_manufacturer,
+            manufacturer_confident=rec.manufacturer_confident,
+            manufacturer_confidence_note=rec.manufacturer_confidence_note,
+            product_quantity=rec.product_quantity,
+            extra_details=rec.extra_details,
+            overall_confidence=rec.overall_confidence,
+            extraction_status="extracting",
+            extraction_error=None,
+            model_used=chosen_model,
+        )
+        _track_background_task(
+            _run_background_extraction(rec.id, image_path, chosen_model, high_detail=False)
+        )
+        started += 1
+    return {"started": started}
 
 
 @app.post("/api/records/bulk-staff")
@@ -237,6 +331,7 @@ async def reextract_record(
             extractor.extract_product_from_image,
             image_path,
             model=model,
+            high_detail=True,
         )
         updated = db.apply_extraction_result(
             record_id,

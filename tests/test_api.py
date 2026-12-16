@@ -100,10 +100,12 @@ def test_upload_edit_filter_export_and_delete(
     ]
     idx = {"count": 0}
 
-    def fake_extract(image_path: Path, *, model=None, api_key=None, client=None):
+    def fake_extract(
+        image_path: Path, *, model=None, api_key=None, client=None, high_detail=False
+    ):
         result = responses[idx["count"]]
         idx["count"] += 1
-        return result, model or "gemini-3.8-flash"
+        return result, model or "gemini-3.5-flash-lite"
 
     monkeypatch.setattr(extractor, "extract_product_from_image", fake_extract)
 
@@ -117,6 +119,7 @@ def test_upload_edit_filter_export_and_delete(
             "batch_name": "Accra Team",
             "default_staff_name": "eric sadick",
             "auto_extract": "true",
+            "background": "false",
         },
     )
     assert upload_res.status_code == 200
@@ -231,15 +234,15 @@ def test_extractor_interactions_payload(tmp_path: Path) -> None:
         interactions = FakeInteractions()
 
     result, used_model = extractor.extract_product_from_image(
-        img_path, model="gemini-3.8-flash", client=FakeClient()
+        img_path, model="gemini-3.5-flash-lite", client=FakeClient()
     )
-    assert used_model == "gemini-3.8-flash"
+    assert used_model == "gemini-3.5-flash-lite"
     assert result.product_name == "PARACETAMOL 500MG"
     assert result.packaging_type == "BOX"
     assert result.conversion_setup == "TABLET"
     assert result.product_manufacturer == "GSK"
     assert result.manufacturer_confident is True
-    assert captured["model"] == "gemini-3.8-flash"
-    assert captured["response_format"]["mime_type"] == "application/json"
+    assert captured["model"] == "gemini-3.5-flash-lite"
+    assert captured["generation_config"]["thinking_level"] == "minimal"
     assert captured["input"][1]["type"] == "image"
-    assert captured["input"][1]["resolution"] == "high"
+    assert captured["input"][1]["resolution"] == "medium"

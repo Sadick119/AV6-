@@ -26,6 +26,7 @@ import {
   fetchRecords,
   getExportUrl,
   reextractRecord,
+  retryFailedRecords,
   saveSettings,
   updateRecord,
   uploadPhotos,
@@ -98,7 +99,7 @@ export function App() {
   const [batchName, setBatchName] = useState("");
   const [defaultStaffName, setDefaultStaffName] = useState("");
   const [photoIdPrefix, setPhotoIdPrefix] = useState("");
-  const [selectedModel, setSelectedModel] = useState("gemini-3.8-flash");
+  const [selectedModel, setSelectedModel] = useState("gemini-3.5-flash-lite");
   const [autoExtract, setAutoExtract] = useState(true);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -111,9 +112,9 @@ export function App() {
   // Settings modal
   const [showSettings, setShowSettings] = useState(false);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const [h, recs] = await Promise.all([
         fetchHealth(),
         fetchRecords({
@@ -130,13 +131,26 @@ export function App() {
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to load data.");
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [search, batchFilter, statusFilter, unconfidentOnly]);
 
   useEffect(() => {
-    void loadAll();
+    void loadAll(false);
   }, [loadAll]);
+
+  const extractingCount = useMemo(
+    () => records.filter((r) => r.extraction_status === "extracting").length,
+    [records]
+  );
+
+  useEffect(() => {
+    if (extractingCount === 0) return;
+    const timer = window.setInterval(() => {
+      void loadAll(true);
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [extractingCount, loadAll]);
 
   useEffect(() => {
     return () => {
@@ -206,8 +220,8 @@ export function App() {
       });
       queued.forEach((q) => URL.revokeObjectURL(q.previewUrl));
       setQueued([]);
-      await loadAll();
-      if (created.length > 0) {
+      await loadAll(true);
+      if (created.length > 0 && !autoExtract) {
         setInspectedId(created[0].id);
       }
     } catch (err) {
@@ -240,15 +254,11 @@ export function App() {
   };
 
   const handleReextractFailed = async () => {
-    const failedRows = records.filter((r) => r.extraction_status === "failed");
-    if (failedRows.length === 0) return;
     setReextractingAll(true);
     setErrorBanner(null);
     try {
-      for (const row of failedRows) {
-        const updated = await reextractRecord(row.id, selectedModel);
-        setRecords((prev) => prev.map((r) => (r.id === row.id ? updated : r)));
-      }
+      await retryFailedRecords(selectedModel);
+      await loadAll(true);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Batch re-extraction failed.");
     } finally {
@@ -512,17 +522,17 @@ export function App() {
                     onChange={(e) => setSelectedModel(e.target.value)}
                   >
                     {(health?.available_models ?? [
+                      "gemini-3.5-flash-lite",
                       "gemini-3.8-flash",
                       "gemini-4-argon",
-                      "gemini-3.5-flash-lite",
                     ]).map((m) => (
                       <option key={m} value={m}>
                         {m}
-                        {m === "gemini-3.8-flash"
-                          ? " (Recommended)"
-                          : m === "gemini-4-argon"
-                          ? " (Blurry / Hard Labels)"
-                          : " (Fastest)"}
+                        {m === "gemini-3.5-flash-lite"
+                          ? " (Fastest - Recommended)"
+                          : m === "gemini-3.8-flash"
+                          ? " (Balanced)"
+                          : " (Hard / Blurry Labels)"}
                       </option>
                     ))}
                   </select>
@@ -543,7 +553,7 @@ export function App() {
                   >
                     <Sparkles size={15} />
                     {uploading
-                      ? `Extracting ${queued.length} photo(s)...`
+                      ? `Uploading ${queued.length} photo(s)...`
                       : `Upload & Extract (${queued.length})`}
                   </button>
                 </div>
@@ -669,6 +679,25 @@ export function App() {
           </div>
 
           <div className="table-wrap">
+            {extractingCount > 0 && (
+              <div
+                style={{
+                  padding: "10px 16px",
+                  background: "#f0fdfa",
+                  borderBottom: "1px solid #99f6e4",
+                  color: "#0f766e",
+                  fontWeight: 600,
+                  fontSize: 13,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <Sparkles size={15} />
+                Extracting {extractingCount} photo(s) in parallel — rows populate automatically as
+                each finishes...
+              </div>
+            )}
             {loading ? (
               <div className="empty-state">Loading product records...</div>
             ) : records.length === 0 ? (
@@ -814,6 +843,11 @@ function ProductRow({
           onChange={(e) => setDraftName(e.target.value)}
           onBlur={() => commitIfChanged("product_name", draftName, record.product_name)}
         />
+        {record.extraction_status === "extracting" && (
+          <div style={{ marginTop: 4 }}>
+            <span className="badge badge-blue">Extracting with AI...</span>
+          </div>
+        )}
         {record.extraction_status === "failed" && (
           <div className="sub-meta" style={{ color: "#b91c1c" }}>
             Extraction failed: {record.extraction_error || "Check settings"}
