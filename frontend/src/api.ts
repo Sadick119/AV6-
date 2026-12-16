@@ -123,6 +123,20 @@ export async function deleteRecord(id: number): Promise<void> {
   await handleJson<{ deleted: boolean }>(res);
 }
 
+export async function clearRecords(params?: {
+  batch_name?: string;
+  staff_status?: string;
+}): Promise<{ deleted: number }> {
+  const qs = new URLSearchParams();
+  if (params?.batch_name) qs.set("batch_name", params.batch_name);
+  if (params?.staff_status) qs.set("staff_status", params.staff_status);
+  const query = qs.toString();
+  const res = await fetch(`/api/records${query ? `?${query}` : ""}`, {
+    method: "DELETE",
+  });
+  return handleJson<{ deleted: number }>(res);
+}
+
 export function getExportUrl(
   format: "csv" | "xlsx",
   params: {

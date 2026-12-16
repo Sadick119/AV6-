@@ -199,11 +199,17 @@ def test_upload_edit_filter_export_and_delete(
     assert ws["N3"].value == "Packing Type"
     assert ws["O3"].value == "Purchase Unit"
 
-    # Delete record
+    # Delete single record
     del_res = client.delete(f"/api/records/{first['id']}")
     assert del_res.status_code == 200
     assert del_res.json() == {"deleted": True}
     assert len(client.get("/api/records").json()) == 1
+
+    # Clear remaining past items
+    clear_res = client.delete("/api/records")
+    assert clear_res.status_code == 200
+    assert clear_res.json() == {"deleted": 1}
+    assert client.get("/api/records").json() == []
 
 
 def test_extractor_interactions_payload(tmp_path: Path) -> None:

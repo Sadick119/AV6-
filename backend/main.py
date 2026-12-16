@@ -388,6 +388,20 @@ def delete_record(record_id: int) -> dict[str, bool]:
     return {"deleted": True}
 
 
+@app.delete("/api/records")
+def clear_all_records(
+    batch_name: Optional[str] = Query(default=None),
+    staff_status: Optional[str] = Query(default=None),
+) -> dict[str, int]:
+    filenames = db.clear_records(batch_name=batch_name, staff_status=staff_status)
+    uploads_dir_path = db.get_uploads_dir()
+    for name in filenames:
+        image_path = uploads_dir_path / name
+        if image_path.exists():
+            image_path.unlink(missing_ok=True)
+    return {"deleted": len(filenames)}
+
+
 @app.get("/api/export/csv")
 def export_csv(
     search: Optional[str] = Query(default=None),

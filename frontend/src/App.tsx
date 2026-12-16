@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import {
   bulkUpdateStaff,
+  clearRecords,
   deleteRecord,
   fetchHealth,
   fetchRecords,
@@ -285,6 +286,46 @@ export function App() {
       setRecords((prev) => prev.filter((r) => r.id !== id));
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Delete failed.");
+    }
+  };
+
+  const handleClearVerified = async () => {
+    if (
+      !window.confirm(
+        `Clear all ${stats.verified} verified past item(s)${batchFilter ? ` in "${batchFilter}"` : ""}? Make sure you have exported to Excel first.`
+      )
+    ) {
+      return;
+    }
+    try {
+      await clearRecords({
+        batch_name: batchFilter || undefined,
+        staff_status: "verified",
+      });
+      setInspectedId(null);
+      await loadAll(true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to clear verified items.");
+    }
+  };
+
+  const handleClearAll = async () => {
+    const scopeLabel = batchFilter ? `in "${batchFilter}"` : "across all batches";
+    if (
+      !window.confirm(
+        `Permanently clear ${records.length} past item(s) ${scopeLabel} and delete their uploaded photos? Export to Excel first if you need to keep them.`
+      )
+    ) {
+      return;
+    }
+    try {
+      await clearRecords({
+        batch_name: batchFilter || undefined,
+      });
+      setInspectedId(null);
+      await loadAll(true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to clear items.");
     }
   };
 
@@ -661,21 +702,45 @@ export function App() {
               </div>
             </div>
 
-            {batches.length > 0 && (
-              <select
-                className="select"
-                style={{ width: 200 }}
-                value={batchFilter}
-                onChange={(e) => setBatchFilter(e.target.value)}
-              >
-                <option value="">All Teams / Batches</option>
-                {batches.map((b) => (
-                  <option key={b} value={b}>
-                    {b}
-                  </option>
-                ))}
-              </select>
-            )}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {batches.length > 0 && (
+                <select
+                  className="select"
+                  style={{ width: 200 }}
+                  value={batchFilter}
+                  onChange={(e) => setBatchFilter(e.target.value)}
+                >
+                  <option value="">All Teams / Batches</option>
+                  {batches.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {stats.verified > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleClearVerified()}
+                  title="Remove all verified past items"
+                >
+                  <Trash2 size={13} /> Clear Verified ({stats.verified})
+                </button>
+              )}
+
+              {records.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  onClick={() => void handleClearAll()}
+                  title="Clear past items and uploaded photos"
+                >
+                  <Trash2 size={13} /> {batchFilter ? "Clear Batch" : "Clear All Items"}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="table-wrap">

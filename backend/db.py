@@ -327,3 +327,28 @@ def delete_record(record_id: int) -> Optional[str]:
         stored_filename = str(row["stored_filename"])
         conn.execute("DELETE FROM product_records WHERE id = ?", (record_id,))
         return stored_filename
+
+
+def clear_records(
+    *,
+    batch_name: Optional[str] = None,
+    staff_status: Optional[str] = None,
+) -> list[str]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if batch_name:
+        clauses.append("batch_name = ?")
+        params.append(batch_name)
+    if staff_status:
+        clauses.append("staff_status = ?")
+        params.append(staff_status)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT stored_filename FROM product_records {where_sql}",
+            params,
+        ).fetchall()
+        filenames = [str(r["stored_filename"]) for r in rows]
+        conn.execute(f"DELETE FROM product_records {where_sql}", params)
+        return filenames
