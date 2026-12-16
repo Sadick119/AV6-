@@ -22,6 +22,7 @@ import {
 import {
   bulkUpdateStaff,
   clearRecords,
+  deduplicateRecords,
   deleteRecord,
   fetchHealth,
   fetchRecords,
@@ -38,6 +39,18 @@ interface QueuedFile {
   file: File;
   previewUrl: string;
   photoId: string;
+  hash: string;
+}
+
+async function computeFileHash(file: File): Promise<string> {
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  return `${file.name}:${file.size}:${file.lastModified}`;
 }
 
 const PACKING_TYPE_OPTIONS = [
@@ -86,6 +99,7 @@ export function App() {
   const [records, setRecords] = useState<ProductRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
 
   // Filters
   const [search, setSearch] = useState("");
@@ -180,7 +194,7 @@ export function App() {
     [records, inspectedId]
   );
 
-  const addFilesToQueue = (fileList: FileList | File[]) => {
+  const addFilesToQueue = async (fileList: FileList | File[]) => {
     const imageFiles = Array.from(fileList).filter(
       (f) =>
         f.type.startsWith("image/") ||
@@ -188,13 +202,32 @@ export function App() {
     );
     if (imageFiles.length === 0) return;
 
-    const additions: QueuedFile[] = imageFiles.map((file) => ({
-      file,
-      previewUrl: URL.createObjectURL(file),
-      photoId: defaultPhotoIdFromName(file.name),
-    }));
-    setQueued((prev) => [...prev, ...additions]);
-    setShowUpload(true);
+    const existingHashes = new Set(queued.map((q) => q.hash));
+    const additions: QueuedFile[] = [];
+    let skipped = 0;
+
+    for (const file of imageFiles) {
+      const hash = await computeFileHash(file);
+      if (existingHashes.has(hash)) {
+        skipped += 1;
+        continue;
+      }
+      existingHashes.add(hash);
+      additions.push({
+        file,
+        previewUrl: URL.createObjectURL(file),
+        photoId: defaultPhotoIdFromName(file.name),
+        hash,
+      });
+    }
+
+    if (additions.length > 0) {
+      setQueued((prev) => [...prev, ...additions]);
+      setShowUpload(true);
+    }
+    if (skipped > 0) {
+      setInfoBanner(`Removed ${skipped} duplicate image(s) from queue (kept 1 copy each).`);
+    }
   };
 
   const removeQueuedItem = (index: number) => {
@@ -209,8 +242,9 @@ export function App() {
     if (queued.length === 0) return;
     setUploading(true);
     setErrorBanner(null);
+    setInfoBanner(null);
     try {
-      const created = await uploadPhotos({
+      const { records: created, duplicatesSkipped } = await uploadPhotos({
         files: queued.map((q) => q.file),
         photoIds: photoIdPrefix.trim() ? [] : queued.map((q) => q.photoId),
         photoIdPrefix: photoIdPrefix.trim(),
@@ -222,6 +256,11 @@ export function App() {
       queued.forEach((q) => URL.revokeObjectURL(q.previewUrl));
       setQueued([]);
       await loadAll(true);
+      if (duplicatesSkipped > 0) {
+        setInfoBanner(
+          `Skipped ${duplicatesSkipped} duplicate image(s) and kept 1 copy.`
+        );
+      }
       if (created.length > 0 && !autoExtract) {
         setInspectedId(created[0].id);
       }
@@ -329,6 +368,20 @@ export function App() {
     }
   };
 
+  const handleDeduplicateExisting = async () => {
+    try {
+      const { removed } = await deduplicateRecords();
+      await loadAll(true);
+      setInfoBanner(
+        removed > 0
+          ? `Removed ${removed} duplicate past item(s) (kept 1 copy of each image).`
+          : "No duplicate images found."
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to remove duplicates.");
+    }
+  };
+
   const exportFilterParams = {
     search: search.trim() || undefined,
     batch_name: batchFilter || undefined,
@@ -410,6 +463,29 @@ export function App() {
           <div className="error-banner">
             <span>{errorBanner}</span>
             <button className="btn btn-sm" onClick={() => setErrorBanner(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {infoBanner && (
+          <div
+            style={{
+              padding: "10px 16px",
+              borderRadius: 10,
+              background: "#eff6ff",
+              border: "1px solid #bfdbfe",
+              color: "#1e40af",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              fontWeight: 600,
+              fontSize: 13,
+            }}
+          >
+            <span>{infoBanner}</span>
+            <button className="btn btn-sm" onClick={() => setInfoBanner(null)}>
               Dismiss
             </button>
           </div>
@@ -717,6 +793,17 @@ export function App() {
                     </option>
                   ))}
                 </select>
+              )}
+
+              {records.length > 1 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleDeduplicateExisting()}
+                  title="Remove duplicate photos and keep one copy each"
+                >
+                  Remove Duplicates
+                </button>
               )}
 
               {stats.verified > 0 && (

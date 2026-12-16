@@ -212,6 +212,36 @@ def test_upload_edit_filter_export_and_delete(
     assert client.get("/api/records").json() == []
 
 
+def test_duplicate_images_keep_only_one(client: TestClient) -> None:
+    same_img = _make_test_image_bytes((40, 90, 140))
+    other_img = _make_test_image_bytes((180, 70, 50))
+
+    # Upload 2 identical images + 1 unique image in same batch -> keeps 2, skips 1
+    res = client.post(
+        "/api/records/upload",
+        files=[
+            ("files", ("IMG_001.jpg", same_img, "image/jpeg")),
+            ("files", ("IMG_001_copy.jpg", same_img, "image/jpeg")),
+            ("files", ("IMG_002.jpg", other_img, "image/jpeg")),
+        ],
+        data={"auto_extract": "false"},
+    )
+    assert res.status_code == 200
+    assert res.headers.get("X-Duplicates-Skipped") == "1"
+    assert len(res.json()) == 2
+
+    # Uploading the same image again later also skips it
+    res2 = client.post(
+        "/api/records/upload",
+        files=[("files", ("IMG_001_again.jpg", same_img, "image/jpeg"))],
+        data={"auto_extract": "false"},
+    )
+    assert res2.status_code == 200
+    assert res2.headers.get("X-Duplicates-Skipped") == "1"
+    assert res2.json() == []
+    assert len(client.get("/api/records").json()) == 2
+
+
 def test_extractor_interactions_payload(tmp_path: Path) -> None:
     img_path = tmp_path / "sample.jpg"
     img_path.write_bytes(_make_test_image_bytes())

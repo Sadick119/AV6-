@@ -56,7 +56,7 @@ export async function uploadPhotos(options: {
   defaultStaffName: string;
   model: string;
   autoExtract: boolean;
-}): Promise<ProductRecord[]> {
+}): Promise<{ records: ProductRecord[]; duplicatesSkipped: number }> {
   const form = new FormData();
   for (const file of options.files) {
     form.append("files", file);
@@ -72,7 +72,17 @@ export async function uploadPhotos(options: {
     method: "POST",
     body: form,
   });
-  return handleJson<ProductRecord[]>(res);
+  const skippedHeader = res.headers.get("X-Duplicates-Skipped");
+  const records = await handleJson<ProductRecord[]>(res);
+  return {
+    records,
+    duplicatesSkipped: skippedHeader ? Number.parseInt(skippedHeader, 10) || 0 : 0,
+  };
+}
+
+export async function deduplicateRecords(): Promise<{ removed: number }> {
+  const res = await fetch("/api/records/deduplicate", { method: "POST" });
+  return handleJson<{ removed: number }>(res);
 }
 
 export async function bulkUpdateStaff(

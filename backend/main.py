@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import json
 import os
 import re
@@ -172,6 +173,7 @@ async def _run_background_extraction(
 
 @app.post("/api/records/upload", response_model=list[ProductRecord])
 async def upload_and_extract(
+    response: Response,
     files: list[UploadFile] = File(...),
     photo_ids_json: Optional[str] = Form(default=None),
     photo_id_prefix: str = Form(default=""),
@@ -198,6 +200,8 @@ async def upload_and_extract(
     staff_prefill = default_staff_name.strip().upper()
     chosen_model = (model or extractor.get_default_model()).strip()
 
+    seen_hashes = db.get_existing_image_hashes()
+    skipped_duplicates = 0
     created_records: list[ProductRecord] = []
     queued_jobs: list[tuple[int, Path]] = []
 
@@ -208,14 +212,21 @@ async def upload_and_extract(
             raise HTTPException(status_code=400, detail=f"Uploaded file '{orig_name}' is empty.")
 
         norm_bytes, ext, _ = extractor.normalize_uploaded_image(raw_bytes, Path(orig_name).suffix)
+        image_hash = hashlib.sha256(norm_bytes).hexdigest()
+        if image_hash in seen_hashes:
+            skipped_duplicates += 1
+            continue
+        seen_hashes.add(image_hash)
+
         stored_filename = f"{uuid.uuid4().hex}{ext}"
         dest_path = uploads_path / stored_filename
         dest_path.write_bytes(norm_bytes)
 
         custom_id = provided_ids[idx] if idx < len(provided_ids) else None
+        seq_num = start_seq + len(created_records)
         if not custom_id and photo_id_prefix.strip():
-            custom_id = f"{photo_id_prefix.strip()}-{start_seq + idx:04d}"
-        photo_id = _safe_photo_id(custom_id, orig_name, start_seq + idx)
+            custom_id = f"{photo_id_prefix.strip()}-{seq_num:04d}"
+        photo_id = _safe_photo_id(custom_id, orig_name, seq_num)
 
         if not auto_extract:
             rec = db.create_record(
@@ -226,20 +237,9 @@ async def upload_and_extract(
                 staff_data=staff_prefill,
                 extraction_status="manual",
                 model_used="",
+                image_hash=image_hash,
             )
             created_records.append(rec)
-        elif background:
-            rec = db.create_record(
-                photo_id=photo_id,
-                original_filename=orig_name,
-                stored_filename=stored_filename,
-                batch_name=batch_name.strip(),
-                staff_data=staff_prefill,
-                extraction_status="extracting",
-                model_used=chosen_model,
-            )
-            created_records.append(rec)
-            queued_jobs.append((rec.id, dest_path))
         else:
             rec = db.create_record(
                 photo_id=photo_id,
@@ -249,6 +249,7 @@ async def upload_and_extract(
                 staff_data=staff_prefill,
                 extraction_status="extracting",
                 model_used=chosen_model,
+                image_hash=image_hash,
             )
             created_records.append(rec)
             queued_jobs.append((rec.id, dest_path))
@@ -267,9 +268,22 @@ async def upload_and_extract(
                 )
             )
             refreshed = [db.get_record_with_filename(r.id) for r in created_records]
+            response.headers["X-Duplicates-Skipped"] = str(skipped_duplicates)
             return [pair[0] for pair in refreshed if pair is not None]
 
+    response.headers["X-Duplicates-Skipped"] = str(skipped_duplicates)
     return created_records
+
+
+@app.post("/api/records/deduplicate")
+def deduplicate_existing_records() -> dict[str, int]:
+    removed_files = db.deduplicate_records()
+    uploads_dir_path = db.get_uploads_dir()
+    for name in removed_files:
+        image_path = uploads_dir_path / name
+        if image_path.exists():
+            image_path.unlink(missing_ok=True)
+    return {"removed": len(removed_files)}
 
 
 @app.post("/api/records/retry-failed")

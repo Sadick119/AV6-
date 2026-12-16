@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -63,11 +64,34 @@ def init_db() -> None:
                 extraction_status TEXT NOT NULL DEFAULT 'extracted',
                 extraction_error TEXT,
                 model_used TEXT NOT NULL DEFAULT '',
+                image_hash TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
             """
         )
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(product_records)").fetchall()
+        }
+        if "image_hash" not in cols:
+            conn.execute(
+                "ALTER TABLE product_records ADD COLUMN image_hash TEXT NOT NULL DEFAULT ''"
+            )
+
+        # Backfill hashes for any existing rows whose uploaded file is on disk
+        missing = conn.execute(
+            "SELECT id, stored_filename FROM product_records WHERE image_hash = ''"
+        ).fetchall()
+        uploads_dir = get_uploads_dir()
+        for row in missing:
+            file_path = uploads_dir / str(row["stored_filename"])
+            if file_path.is_file():
+                digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                conn.execute(
+                    "UPDATE product_records SET image_hash = ? WHERE id = ?",
+                    (digest, row["id"]),
+                )
 
 
 def _now_iso() -> str:
@@ -128,6 +152,7 @@ def create_record(
     extraction_status: str = "extracted",
     extraction_error: Optional[str] = None,
     model_used: str = "",
+    image_hash: str = "",
 ) -> ProductRecord:
     now = _now_iso()
     resolved_purchase_unit = purchase_unit if purchase_unit is not None else packaging_type
@@ -140,8 +165,8 @@ def create_record(
                 product_manufacturer, manufacturer_confident, manufacturer_confidence_note,
                 product_quantity, staff_data, staff_status, extra_details,
                 overall_confidence, extraction_status, extraction_error, model_used,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                image_hash, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 photo_id,
@@ -163,6 +188,7 @@ def create_record(
                 extraction_status,
                 extraction_error,
                 model_used,
+                image_hash,
                 now,
                 now,
             ),
@@ -352,3 +378,46 @@ def clear_records(
         filenames = [str(r["stored_filename"]) for r in rows]
         conn.execute(f"DELETE FROM product_records {where_sql}", params)
         return filenames
+
+
+def get_existing_image_hashes() -> set[str]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT image_hash FROM product_records WHERE image_hash != ''"
+        ).fetchall()
+        return {str(r["image_hash"]) for r in rows}
+
+
+def deduplicate_records() -> list[str]:
+    """Keep one record per duplicate image_hash (or identical photo_id when unhashed) and return removed filenames."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, photo_id, stored_filename, staff_status, extraction_status, image_hash "
+            "FROM product_records ORDER BY id ASC"
+        ).fetchall()
+
+        def score(r: sqlite3.Row) -> tuple[int, int, int]:
+            staff_rank = 2 if r["staff_status"] == "verified" else 1 if r["staff_status"] == "pending" else 0
+            ext_rank = 2 if r["extraction_status"] == "extracted" else 1 if r["extraction_status"] == "manual" else 0
+            return (staff_rank, ext_rank, -int(r["id"]))
+
+        groups: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            key = f"hash:{row['image_hash']}" if row["image_hash"] else f"pid:{row['photo_id']}"
+            groups.setdefault(key, []).append(row)
+
+        remove_ids: list[int] = []
+        remove_files: list[str] = []
+        for items in groups.values():
+            if len(items) <= 1:
+                continue
+            keeper = max(items, key=score)
+            for item in items:
+                if item["id"] != keeper["id"]:
+                    remove_ids.append(int(item["id"]))
+                    remove_files.append(str(item["stored_filename"]))
+
+        if remove_ids:
+            placeholders = ",".join("?" for _ in remove_ids)
+            conn.execute(f"DELETE FROM product_records WHERE id IN ({placeholders})", remove_ids)
+        return remove_files
