@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv, set_key
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from backend import db, exporter, extractor
+from backend.models import (
+    ApiKeySettingsRequest,
+    BulkStaffUpdateRequest,
+    ProductRecord,
+    ProductRecordUpdate,
+)
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = ROOT_DIR / ".env"
+FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
+
+load_dotenv(ENV_PATH)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    db.get_uploads_dir()
+    yield
+
+
+app = FastAPI(
+    title="MedCatalog AI — Healthcare Product Photo Extractor",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+uploads_dir = db.get_uploads_dir()
+app.mount("/uploads", StaticFiles(directory=str(uploads_dir)), name="uploads")
+
+
+def _safe_photo_id(raw: Optional[str], fallback_filename: str, seq: int) -> str:
+    if raw and raw.strip():
+        return raw.strip()
+    stem = Path(fallback_filename).stem.strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-")
+    return cleaned or f"IMG-{seq:04d}"
+
+
+@app.get("/api/health")
+def health() -> dict[str, object]:
+    key_set = bool(extractor.get_gemini_api_key())
+    return {
+        "status": "ok",
+        "gemini_configured": key_set,
+        "default_model": extractor.get_default_model(),
+        "available_models": list(extractor.ALLOWED_MODELS),
+    }
+
+
+@app.post("/api/settings")
+def update_settings(payload: ApiKeySettingsRequest) -> dict[str, object]:
+    if not ENV_PATH.exists():
+        ENV_PATH.write_text("", encoding="utf-8")
+
+    if payload.api_key is not None:
+        cleaned_key = payload.api_key.strip()
+        if cleaned_key:
+            os.environ["GEMINI_API_KEY"] = cleaned_key
+            set_key(str(ENV_PATH), "GEMINI_API_KEY", cleaned_key)
+        else:
+            os.environ.pop("GEMINI_API_KEY", None)
+            set_key(str(ENV_PATH), "GEMINI_API_KEY", "")
+
+    if payload.default_model is not None:
+        chosen_model = payload.default_model.strip() or extractor.DEFAULT_MODEL
+        os.environ["GEMINI_MODEL"] = chosen_model
+        set_key(str(ENV_PATH), "GEMINI_MODEL", chosen_model)
+
+    return {
+        "gemini_configured": bool(extractor.get_gemini_api_key()),
+        "default_model": extractor.get_default_model(),
+    }
+
+
+@app.get("/api/records", response_model=list[ProductRecord])
+def list_records(
+    search: Optional[str] = Query(default=None),
+    batch_name: Optional[str] = Query(default=None),
+    staff_status: Optional[str] = Query(default=None),
+    unconfident_only: bool = Query(default=False),
+) -> list[ProductRecord]:
+    return db.list_records(
+        search=search,
+        batch_name=batch_name,
+        staff_status=staff_status,
+        unconfident_only=unconfident_only,
+    )
+
+
+@app.post("/api/records/upload", response_model=list[ProductRecord])
+async def upload_and_extract(
+    files: list[UploadFile] = File(...),
+    photo_ids_json: Optional[str] = Form(default=None),
+    photo_id_prefix: str = Form(default=""),
+    batch_name: str = Form(default=""),
+    default_staff_name: str = Form(default=""),
+    model: Optional[str] = Form(default=None),
+    auto_extract: bool = Form(default=True),
+) -> list[ProductRecord]:
+    if not files:
+        raise HTTPException(status_code=400, detail="No image files uploaded.")
+
+    provided_ids: list[str] = []
+    if photo_ids_json:
+        try:
+            parsed_ids = json.loads(photo_ids_json)
+            if isinstance(parsed_ids, list):
+                provided_ids = [str(x) for x in parsed_ids]
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Invalid photo_ids_json format.") from exc
+
+    start_seq = db.get_next_sequence_number()
+    uploads_path = db.get_uploads_dir()
+    semaphore = asyncio.Semaphore(4)
+    staff_prefill = default_staff_name.strip().upper()
+
+    async def process_one(idx: int, upload: UploadFile) -> ProductRecord:
+        orig_name = upload.filename or f"photo_{idx + 1}.jpg"
+        raw_bytes = await upload.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail=f"Uploaded file '{orig_name}' is empty.")
+
+        norm_bytes, ext, _ = extractor.normalize_uploaded_image(raw_bytes, Path(orig_name).suffix)
+        stored_filename = f"{uuid.uuid4().hex}{ext}"
+        dest_path = uploads_path / stored_filename
+        dest_path.write_bytes(norm_bytes)
+
+        custom_id = provided_ids[idx] if idx < len(provided_ids) else None
+        if not custom_id and photo_id_prefix.strip():
+            custom_id = f"{photo_id_prefix.strip()}-{start_seq + idx:04d}"
+        photo_id = _safe_photo_id(custom_id, orig_name, start_seq + idx)
+
+        if not auto_extract:
+            return db.create_record(
+                photo_id=photo_id,
+                original_filename=orig_name,
+                stored_filename=stored_filename,
+                batch_name=batch_name.strip(),
+                staff_data=staff_prefill,
+                extraction_status="manual",
+                model_used="",
+            )
+
+        async with semaphore:
+            try:
+                extracted, used_model = await asyncio.to_thread(
+                    extractor.extract_product_from_image,
+                    dest_path,
+                    model=model,
+                )
+                return db.create_record(
+                    photo_id=photo_id,
+                    original_filename=orig_name,
+                    stored_filename=stored_filename,
+                    batch_name=batch_name.strip(),
+                    product_name=extracted.product_name,
+                    packaging_type=extracted.packaging_type,
+                    purchase_unit=extracted.packaging_type,
+                    conversion_setup=extracted.conversion_setup,
+                    product_manufacturer=extracted.product_manufacturer,
+                    manufacturer_confident=extracted.manufacturer_confident,
+                    manufacturer_confidence_note=extracted.manufacturer_confidence_note,
+                    product_quantity=extracted.product_quantity,
+                    staff_data=staff_prefill,
+                    extra_details=extracted.extra_details,
+                    overall_confidence=extracted.overall_confidence,
+                    extraction_status="extracted",
+                    extraction_error=None,
+                    model_used=used_model,
+                )
+            except Exception as exc:
+                return db.create_record(
+                    photo_id=photo_id,
+                    original_filename=orig_name,
+                    stored_filename=stored_filename,
+                    batch_name=batch_name.strip(),
+                    staff_data=staff_prefill,
+                    manufacturer_confident=False,
+                    manufacturer_confidence_note="Extraction failed — verify manually or retry",
+                    overall_confidence="low",
+                    extraction_status="failed",
+                    extraction_error=str(exc),
+                    model_used=(model or extractor.get_default_model()),
+                )
+
+    results = await asyncio.gather(*(process_one(i, f) for i, f in enumerate(files)))
+    return list(results)
+
+
+@app.post("/api/records/bulk-staff")
+def bulk_update_staff(payload: BulkStaffUpdateRequest) -> dict[str, int]:
+    updated = db.bulk_update_staff_data(payload.staff_data.upper(), only_empty=payload.only_empty)
+    return {"updated": updated}
+
+
+@app.post("/api/records/{record_id}/reextract", response_model=ProductRecord)
+async def reextract_record(
+    record_id: int,
+    model: Optional[str] = Query(default=None),
+) -> ProductRecord:
+    found = db.get_record_with_filename(record_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Record not found.")
+    _, stored_filename = found
+    image_path = db.get_uploads_dir() / stored_filename
+    if not image_path.exists():
+        raise HTTPException(status_code=404, detail="Uploaded photo file is missing on disk.")
+
+    try:
+        extracted, used_model = await asyncio.to_thread(
+            extractor.extract_product_from_image,
+            image_path,
+            model=model,
+        )
+        updated = db.apply_extraction_result(
+            record_id,
+            product_name=extracted.product_name,
+            packaging_type=extracted.packaging_type,
+            conversion_setup=extracted.conversion_setup,
+            product_manufacturer=extracted.product_manufacturer,
+            manufacturer_confident=extracted.manufacturer_confident,
+            manufacturer_confidence_note=extracted.manufacturer_confidence_note,
+            product_quantity=extracted.product_quantity,
+            extra_details=extracted.extra_details,
+            overall_confidence=extracted.overall_confidence,
+            extraction_status="extracted",
+            extraction_error=None,
+            model_used=used_model,
+        )
+    except Exception as exc:
+        updated = db.apply_extraction_result(
+            record_id,
+            product_name="",
+            packaging_type="",
+            conversion_setup="",
+            product_manufacturer="",
+            manufacturer_confident=False,
+            manufacturer_confidence_note="Extraction failed — verify manually or retry",
+            product_quantity="",
+            extra_details="",
+            overall_confidence="low",
+            extraction_status="failed",
+            extraction_error=str(exc),
+            model_used=(model or extractor.get_default_model()),
+        )
+
+    assert updated is not None
+    return updated
+
+
+@app.patch("/api/records/{record_id}", response_model=ProductRecord)
+def patch_record(record_id: int, patch: ProductRecordUpdate) -> ProductRecord:
+    updated = db.update_record(record_id, patch)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Record not found.")
+    return updated
+
+
+@app.delete("/api/records/{record_id}")
+def delete_record(record_id: int) -> dict[str, bool]:
+    stored_filename = db.delete_record(record_id)
+    if stored_filename is None:
+        raise HTTPException(status_code=404, detail="Record not found.")
+    image_path = db.get_uploads_dir() / stored_filename
+    if image_path.exists():
+        image_path.unlink(missing_ok=True)
+    return {"deleted": True}
+
+
+@app.get("/api/export/csv")
+def export_csv(
+    search: Optional[str] = Query(default=None),
+    batch_name: Optional[str] = Query(default=None),
+    staff_status: Optional[str] = Query(default=None),
+    unconfident_only: bool = Query(default=False),
+) -> Response:
+    records = db.list_records(
+        search=search,
+        batch_name=batch_name,
+        staff_status=staff_status,
+        unconfident_only=unconfident_only,
+        ascending=True,
+    )
+    payload = exporter.build_csv_bytes(records)
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="Product_Master.csv"'},
+    )
+
+
+@app.get("/api/export/xlsx")
+def export_xlsx(
+    search: Optional[str] = Query(default=None),
+    batch_name: Optional[str] = Query(default=None),
+    staff_status: Optional[str] = Query(default=None),
+    unconfident_only: bool = Query(default=False),
+    sheet_name: str = Query(default="Accra Team"),
+) -> Response:
+    records = db.list_records(
+        search=search,
+        batch_name=batch_name,
+        staff_status=staff_status,
+        unconfident_only=unconfident_only,
+        ascending=True,
+    )
+    chosen_sheet = batch_name or sheet_name
+    payload = exporter.build_xlsx_bytes(records, sheet_title=chosen_sheet)
+    return Response(
+        content=payload,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="Product_Master.xlsx"'},
+    )
+
+
+if FRONTEND_DIST.exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str) -> FileResponse:
+        candidate = FRONTEND_DIST / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(FRONTEND_DIST / "index.html")

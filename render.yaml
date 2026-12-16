@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: medcatalog-ai
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: APP_DATA_DIR
+        value: /app/data
+    # For permanent storage of uploaded photos & SQLite across restarts/redeploys,
+    # upgrade from 'free' to 'starter' and uncomment the disk block below:
+    # disk:
+    #   name: medcatalog-data
+    #   mountPath: /app/data
+    #   sizeGB: 10

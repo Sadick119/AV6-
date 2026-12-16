@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+from PIL import Image
+
+from backend import extractor
+from backend.main import app
+from backend.models import ProductExtractionAI
+
+
+def _make_test_image_bytes(color: tuple[int, int, int] = (20, 120, 180)) -> bytes:
+    buf = io.BytesIO()
+    img = Image.new("RGB", (120, 90), color=color)
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def test_health_endpoint(client: TestClient) -> None:
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert "gemini-3.8-flash" in body["available_models"]
+
+
+def test_normalization_matches_excel_rules() -> None:
+    bottle_raw = ProductExtractionAI(
+        product_name="Vaseline Intensive Care 400ml (Aloe Soothe)",
+        packaging_type="Bottle",
+        conversion_setup="mL",
+        product_manufacturer="Vaseline",
+        manufacturer_confident=True,
+        manufacturer_confidence_note="Clearly printed",
+        product_quantity="400 ml",
+        extra_details="",
+        overall_confidence="high",
+    )
+    norm = extractor.normalize_extraction_result(bottle_raw)
+    assert norm.product_name == "VASELINE INTENSIVE CARE 400ML (ALOE SOOTHE)"
+    assert norm.packaging_type == "BOTTLE"
+    assert norm.conversion_setup == "BOTTLE"
+    assert norm.product_manufacturer == "VASELINE"
+    assert norm.product_quantity == "1"
+
+    box_raw = ProductExtractionAI(
+        product_name="Cyclophosphamide Tablets IP 50 mg (Phosmira)",
+        packaging_type="Boxes",
+        conversion_setup="Tablets",
+        product_manufacturer="Phosmira",
+        manufacturer_confident=True,
+        manufacturer_confidence_note="Clearly printed",
+        product_quantity="10 x 10",
+        extra_details="",
+        overall_confidence="high",
+    )
+    box_norm = extractor.normalize_extraction_result(box_raw)
+    assert box_norm.packaging_type == "BOX"
+    assert box_norm.conversion_setup == "TABLET"
+    assert box_norm.product_quantity == "100"
+
+
+def test_upload_edit_filter_export_and_delete(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    responses = [
+        ProductExtractionAI(
+            product_name="AMOXICILLIN 500MG (AMOXIL)",
+            packaging_type="BOX",
+            conversion_setup="CAPSULE",
+            product_manufacturer="PFIZER",
+            manufacturer_confident=True,
+            manufacturer_confidence_note="Clearly printed on front box",
+            product_quantity="100",
+            extra_details="Rx Only",
+            overall_confidence="high",
+        ),
+        ProductExtractionAI(
+            product_name="HYDROCORTISONE CREAM 1%",
+            packaging_type="TUBE",
+            conversion_setup="TUBE",
+            product_manufacturer="UNKNOWN",
+            manufacturer_confident=False,
+            manufacturer_confidence_note="Manufacturer text blurred on back fold",
+            product_quantity="1",
+            extra_details="Topical",
+            overall_confidence="medium",
+        ),
+    ]
+    idx = {"count": 0}
+
+    def fake_extract(image_path: Path, *, model=None, api_key=None, client=None):
+        result = responses[idx["count"]]
+        idx["count"] += 1
+        return result, model or "gemini-3.8-flash"
+
+    monkeypatch.setattr(extractor, "extract_product_from_image", fake_extract)
+
+    upload_res = client.post(
+        "/api/records/upload",
+        files=[
+            ("files", ("IMG_20261202_133951_959.jpg", _make_test_image_bytes(), "image/jpeg")),
+            ("files", ("IMG_20261202_135732_276.jpg", _make_test_image_bytes((200, 60, 60)), "image/jpeg")),
+        ],
+        data={
+            "batch_name": "Accra Team",
+            "default_staff_name": "eric sadick",
+            "auto_extract": "true",
+        },
+    )
+    assert upload_res.status_code == 200
+    created = upload_res.json()
+    assert len(created) == 2
+
+    first, second = created
+    assert first["photo_id"] == "IMG_20261202_133951_959"
+    assert first["packaging_type"] == "BOX"
+    assert first["purchase_unit"] == "BOX"
+    assert first["conversion_setup"] == "CAPSULE"
+    assert first["staff_data"] == "ERIC SADICK"
+    assert first["manufacturer_confident"] is True
+
+    assert second["photo_id"] == "IMG_20261202_135732_276"
+    assert second["manufacturer_confident"] is False
+
+    # Edit packaging_type and verify purchase_unit stays synced
+    patch_res = client.patch(
+        f"/api/records/{second['id']}",
+        json={
+            "packaging_type": "CONTAINER",
+            "product_manufacturer": "PERRIGO",
+            "manufacturer_confident": True,
+            "staff_status": "verified",
+        },
+    )
+    assert patch_res.status_code == 200
+    patched = patch_res.json()
+    assert patched["packaging_type"] == "CONTAINER"
+    assert patched["purchase_unit"] == "CONTAINER"
+    assert patched["staff_status"] == "verified"
+
+    # Bulk update empty staff rows
+    bulk_res = client.post(
+        "/api/records/bulk-staff",
+        json={"staff_data": "ERIC SADICK", "only_empty": False},
+    )
+    assert bulk_res.status_code == 200
+    assert bulk_res.json()["updated"] == 2
+
+    # Export CSV
+    csv_res = client.get("/api/export/csv")
+    assert csv_res.status_code == 200
+    csv_text = csv_res.content.decode("utf-8-sig")
+    assert "Sr No,Product Name,Reference Photo (click to open),Packing Type,Purchase Unit,Conversion setup,Product Manufacturer,Packing Each Qty,Data Fill by Staff" in csv_text
+    assert "AMOXICILLIN 500MG (AMOXIL)" in csv_text
+    assert "ERIC SADICK" in csv_text
+
+    # Export XLSX matching Product Master layout
+    xlsx_res = client.get("/api/export/xlsx", params={"batch_name": "Accra Team"})
+    assert xlsx_res.status_code == 200
+    wb = load_workbook(io.BytesIO(xlsx_res.content))
+    assert wb.sheetnames == ["Accra Team", "Confidence & Audit"]
+    ws = wb["Accra Team"]
+    assert ws["B1"].value == "CAP"
+    assert ws["C2"].value == "Team will Enter"
+    assert ws["H2"].value == "Pharmacy Team"
+    assert ws["I2"].value == "Team will work on this"
+    headers = [ws.cell(row=3, column=i).value for i in range(1, 10)]
+    assert headers == [
+        "Sr No",
+        "Product Name",
+        "Reference Photo (click to open)",
+        "Packing Type",
+        "Purchase Unit",
+        "Conversion setup",
+        "Product Manufacturer",
+        "Packing Each Qty",
+        "Data Fill by Staff",
+    ]
+    assert ws["A4"].value == 1
+    assert ws["B4"].value == "AMOXICILLIN 500MG (AMOXIL)"
+    assert ws["C4"].value == "IMG_20261202_133951_959"
+    assert ws["H4"].value == 100
+    assert ws["I4"].value == "ERIC SADICK"
+    assert ws["N3"].value == "Packing Type"
+    assert ws["O3"].value == "Purchase Unit"
+
+    # Delete record
+    del_res = client.delete(f"/api/records/{first['id']}")
+    assert del_res.status_code == 200
+    assert del_res.json() == {"deleted": True}
+    assert len(client.get("/api/records").json()) == 1
+
+
+def test_extractor_interactions_payload(tmp_path: Path) -> None:
+    img_path = tmp_path / "sample.jpg"
+    img_path.write_bytes(_make_test_image_bytes())
+
+    captured: dict = {}
+
+    class FakeInteraction:
+        output_text = ProductExtractionAI(
+            product_name="Paracetamol 500mg",
+            packaging_type="Box",
+            conversion_setup="Tablets",
+            product_manufacturer="GSK",
+            manufacturer_confident=True,
+            manufacturer_confidence_note="Clearly printed GSK logo and name",
+            product_quantity="24",
+            extra_details="Blister pack",
+            overall_confidence="high",
+        ).model_dump_json()
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return FakeInteraction()
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    result, used_model = extractor.extract_product_from_image(
+        img_path, model="gemini-3.8-flash", client=FakeClient()
+    )
+    assert used_model == "gemini-3.8-flash"
+    assert result.product_name == "PARACETAMOL 500MG"
+    assert result.packaging_type == "BOX"
+    assert result.conversion_setup == "TABLET"
+    assert result.product_manufacturer == "GSK"
+    assert result.manufacturer_confident is True
+    assert captured["model"] == "gemini-3.8-flash"
+    assert captured["response_format"]["mime_type"] == "application/json"
+    assert captured["input"][1]["type"] == "image"
+    assert captured["input"][1]["resolution"] == "high"
