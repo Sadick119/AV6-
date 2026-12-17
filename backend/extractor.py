@@ -141,6 +141,13 @@ def _is_retryable_model_error(exc: Exception) -> bool:
     )
 
 
+def _generation_config_for_model(model_name: str, base_config: dict[str, Any]) -> dict[str, Any]:
+    cfg = dict(base_config)
+    if "3.1" in model_name:
+        cfg.pop("thinking_level", None)
+    return cfg
+
+
 def _create_interaction_with_fallback(
     client: genai.Client,
     *,
@@ -156,15 +163,29 @@ def _create_interaction_with_fallback(
 
     last_exc: Optional[Exception] = None
     for model_name in active:
+        cfg = _generation_config_for_model(model_name, generation_config)
         try:
             resp = client.interactions.create(
                 model=model_name,
                 input=input_payload,
-                generation_config=generation_config,
+                generation_config=cfg,
                 store=False,
             )
             return resp, model_name
         except Exception as exc:
+            if "THINKING_LEVEL" in str(exc).upper() and "thinking_level" in cfg:
+                cfg_no_think = dict(cfg)
+                cfg_no_think.pop("thinking_level", None)
+                try:
+                    resp = client.interactions.create(
+                        model=model_name,
+                        input=input_payload,
+                        generation_config=cfg_no_think,
+                        store=False,
+                    )
+                    return resp, model_name
+                except Exception as inner_exc:
+                    exc = inner_exc
             last_exc = exc
             if _is_retryable_model_error(exc):
                 _RATE_LIMITED_UNTIL[model_name] = time.monotonic() + 60.0
@@ -392,7 +413,12 @@ def verify_manufacturer_with_search(
         return _MFG_VERIFY_CACHE[cache_key]
 
     search_base = _clean_search_query(norm_product)
-    snippets = search_web_snippets(f"{search_base} manufacturer")
+    snippets = search_web_snippets(f"{search_base} manufacturer company")
+    brand_lead = " ".join(search_base.split()[:2])
+    if brand_lead and len(snippets) < 4:
+        for extra in search_web_snippets(f'"{brand_lead}" "manufactured by" OR "owned by" OR "manufacturer"', max_results=3):
+            if extra not in snippets:
+                snippets.append(extra)
     if not snippets and search_base != norm_product:
         snippets = search_web_snippets(f"{norm_product} manufacturer")
 

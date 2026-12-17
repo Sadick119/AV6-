@@ -382,3 +382,55 @@ def test_model_fallback_on_rate_limit(tmp_path: Path) -> None:
     assert used_model == "gemini-3.1-flash-lite"
     assert res.product_name == "AMOXICILLIN 500MG"
     extractor._RATE_LIMITED_UNTIL.clear()
+
+
+def test_lifespan_resumes_stuck_extracting_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    from backend import db
+
+    db.init_db()
+    uploads = db.get_uploads_dir()
+    img_file = uploads / "stuck.jpg"
+    img_file.write_bytes(_make_test_image_bytes())
+    rec = db.create_record(
+        photo_id="STUCK-001",
+        original_filename="stuck.jpg",
+        stored_filename="stuck.jpg",
+        extraction_status="extracting",
+        model_used="gemini-3.5-flash-lite",
+    )
+
+    def fake_extract(
+        image_path: Path, *, model=None, api_key=None, client=None, high_detail=False
+    ):
+        return (
+            ProductExtractionAI(
+                product_name="RESUMED ITEM 500MG",
+                packaging_type="BOX",
+                conversion_setup="TABLET",
+                product_manufacturer="PFIZER",
+                manufacturer_confident=True,
+                manufacturer_confidence_note="Verified",
+                product_quantity="10",
+                extra_details="",
+                overall_confidence="high",
+            ),
+            "gemini-3.5-flash-lite",
+        )
+
+    monkeypatch.setattr(extractor, "extract_product_from_image", fake_extract)
+    with TestClient(app) as test_client:
+        import time
+
+        for _ in range(20):
+            rows = test_client.get("/api/records").json()
+            if rows[0]["extraction_status"] == "extracted":
+                break
+            time.sleep(0.05)
+        rows = test_client.get("/api/records").json()
+        assert rows[0]["id"] == rec.id
+        assert rows[0]["extraction_status"] == "extracted"
+        assert rows[0]["product_name"] == "RESUMED ITEM 500MG"
