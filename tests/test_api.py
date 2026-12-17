@@ -340,3 +340,45 @@ def test_manufacturer_search_verification_never_guesses(
     assert mfg2 == "UNKNOWN"
     assert conf2 is False
     assert "No clear manufacturer" in note2
+
+
+def test_model_fallback_on_rate_limit(tmp_path: Path) -> None:
+    extractor._RATE_LIMITED_UNTIL.clear()
+    img_path = tmp_path / "sample_fallback.jpg"
+    img_path.write_bytes(_make_test_image_bytes())
+    called_models: list[str] = []
+
+    class FakeResp:
+        output_text = ProductExtractionAI(
+            product_name="AMOXICILLIN 500MG",
+            packaging_type="BOX",
+            conversion_setup="CAPSULE",
+            product_manufacturer="PFIZER",
+            manufacturer_confident=True,
+            manufacturer_confidence_note="Clearly printed on front",
+            product_quantity="100",
+            extra_details="",
+            overall_confidence="high",
+        ).model_dump_json()
+
+    class FakeInteractions:
+        @staticmethod
+        def create(**kwargs):
+            called_models.append(kwargs["model"])
+            if kwargs["model"] == "gemini-3.5-flash-lite":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: Rate limit exceeded")
+            return FakeResp()
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    res, used_model = extractor.extract_product_from_image(
+        img_path,
+        model="gemini-3.5-flash-lite",
+        client=FakeClient(),
+        verify_search=False,
+    )
+    assert called_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert used_model == "gemini-3.1-flash-lite"
+    assert res.product_name == "AMOXICILLIN 500MG"
+    extractor._RATE_LIMITED_UNTIL.clear()

@@ -655,13 +655,16 @@ export function App() {
                   >
                     {(health?.available_models ?? [
                       "gemini-3.5-flash-lite",
+                      "gemini-3.1-flash-lite",
                       "gemini-3.8-flash",
-                      "gemini-4-argon",
+                      "gemini-4-carbon",
                     ]).map((m) => (
                       <option key={m} value={m}>
                         {m}
                         {m === "gemini-3.5-flash-lite"
                           ? " (Fastest - Recommended)"
+                          : m === "gemini-3.1-flash-lite"
+                          ? " (Fast Fallback)"
                           : m === "gemini-3.8-flash"
                           ? " (Balanced)"
                           : " (Hard / Blurry Labels)"}
@@ -868,12 +871,24 @@ export function App() {
                   fontSize: 13,
                   display: "flex",
                   alignItems: "center",
-                  gap: 8,
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
                 }}
               >
-                <Sparkles size={15} />
-                Extracting {extractingCount} photo(s) in parallel — rows populate automatically as
-                each finishes...
+                <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Sparkles size={15} />
+                  Extracting {extractingCount} photo(s) in parallel — rows populate automatically
+                  as each finishes...
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={reextractingAll}
+                  onClick={() => void handleReextractFailed()}
+                >
+                  <RefreshCw size={12} /> {reextractingAll ? "Resuming..." : "Resume Stuck"}
+                </button>
               </div>
             )}
             {loading ? (
@@ -925,9 +940,10 @@ export function App() {
           record={inspectedRecord}
           models={
             health?.available_models ?? [
-              "gemini-3.8-flash",
-              "gemini-4-argon",
               "gemini-3.5-flash-lite",
+              "gemini-3.1-flash-lite",
+              "gemini-3.8-flash",
+              "gemini-4-carbon",
             ]
           }
           reextracting={reextractingId === inspectedRecord.id}
@@ -1591,9 +1607,10 @@ function SettingsModal({ health, onClose, onSaved }: SettingsModalProps) {
               onChange={(e) => setModel(e.target.value)}
             >
               {(health?.available_models ?? [
-                "gemini-3.8-flash",
-                "gemini-4-argon",
                 "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-4-carbon",
               ]).map((m) => (
                 <option key={m} value={m}>
                   {m}

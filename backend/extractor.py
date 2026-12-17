@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,14 +20,21 @@ from backend.models import ProductExtractionAI
 
 ALLOWED_MODELS = (
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
-    "gemini-4-argon",
+    "gemini-4-carbon",
 )
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+MODEL_FALLBACK_ORDER = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+)
 
 _CLIENT_CACHE: dict[str, genai.Client] = {}
 _MFG_VERIFY_CACHE: dict[tuple[str, str], tuple[str, bool, str]] = {}
+_RATE_LIMITED_UNTIL: dict[str, float] = {}
 
 PACKING_TYPE_ALIASES = {
     "BX": "BOX",
@@ -108,15 +116,65 @@ def _get_client(api_key: str) -> genai.Client:
             api_key=api_key,
             http_options=types.HttpOptions(
                 timeout=25000,
-                retry_options=types.HttpRetryOptions(
-                    attempts=2,
-                    initial_delay=1.0,
-                    max_delay=4.0,
-                ),
+                retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
         _CLIENT_CACHE[api_key] = client
     return client
+
+
+def _is_retryable_model_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in (
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "TOO_MANY_REQUESTS",
+            "RATE LIMIT",
+            "503",
+            "SERVICE_UNAVAILABLE",
+            "404",
+            "NOT_FOUND",
+            "NO LONGER AVAILABLE",
+        )
+    )
+
+
+def _create_interaction_with_fallback(
+    client: genai.Client,
+    *,
+    preferred_model: str,
+    input_payload: Any,
+    generation_config: dict[str, Any],
+) -> tuple[Any, str]:
+    now = time.monotonic()
+    candidates = [preferred_model] + [m for m in MODEL_FALLBACK_ORDER if m != preferred_model]
+    active = [m for m in candidates if _RATE_LIMITED_UNTIL.get(m, 0.0) <= now]
+    if not active:
+        active = candidates
+
+    last_exc: Optional[Exception] = None
+    for model_name in active:
+        try:
+            resp = client.interactions.create(
+                model=model_name,
+                input=input_payload,
+                generation_config=generation_config,
+                store=False,
+            )
+            return resp, model_name
+        except Exception as exc:
+            last_exc = exc
+            if _is_retryable_model_error(exc):
+                _RATE_LIMITED_UNTIL[model_name] = time.monotonic() + 60.0
+                continue
+            raise
+
+    assert last_exc is not None
+    raise RuntimeError(
+        f"Gemini quota/availability limit reached across models ({', '.join(active)}): {last_exc}"
+    ) from last_exc
 
 
 def normalize_packing_type(value: str) -> str:
@@ -354,6 +412,20 @@ def verify_manufacturer_with_search(
         _MFG_VERIFY_CACHE[cache_key] = res
         return res
 
+    # Fast deterministic match: if the label clearly printed a manufacturer and search snippets confirm it,
+    # skip an extra Gemini call to save quota and time.
+    if printed_confident and norm_printed not in ("UNKNOWN", "N/A", "NONE"):
+        joined_upper = " ".join(snippets).upper()
+        key_token = norm_printed.split()[0]
+        if len(key_token) >= 3 and (norm_printed in joined_upper or key_token in joined_upper):
+            res = (
+                norm_printed,
+                True,
+                f"Confirmed on label and in search results: {printed_note}".strip(": "),
+            )
+            _MFG_VERIFY_CACHE[cache_key] = res
+            return res
+
     if client is None:
         resolved_key = (api_key or get_gemini_api_key()).strip()
         if not resolved_key:
@@ -376,11 +448,11 @@ def verify_manufacturer_with_search(
     )
 
     try:
-        interaction = client.interactions.create(
-            model=chosen_model,
-            input=verify_prompt,
+        interaction, _ = _create_interaction_with_fallback(
+            client,
+            preferred_model=chosen_model,
+            input_payload=verify_prompt,
             generation_config={"thinking_level": "minimal", "max_output_tokens": 160},
-            store=False,
         )
         data = json.loads(_strip_fences(interaction.output_text or "{}"))
         verified = bool(data.get("verified"))
@@ -438,9 +510,10 @@ def extract_product_from_image(
     resolution = "high" if high_detail else "medium"
     encoded, mime_type = _prepare_ai_image(image_path, max_dim=max_dim)
 
-    interaction = client.interactions.create(
-        model=chosen_model,
-        input=[
+    interaction, used_model = _create_interaction_with_fallback(
+        client,
+        preferred_model=chosen_model,
+        input_payload=[
             {"type": "text", "text": EXTRACTION_PROMPT},
             {
                 "type": "image",
@@ -453,7 +526,6 @@ def extract_product_from_image(
             "thinking_level": "low" if high_detail else "minimal",
             "max_output_tokens": 320,
         },
-        store=False,
     )
 
     if not interaction.output_text:
@@ -468,7 +540,7 @@ def extract_product_from_image(
             printed_confident=parsed.manufacturer_confident,
             printed_note=parsed.manufacturer_confidence_note,
             extra_details=parsed.extra_details,
-            model=chosen_model,
+            model=used_model,
             api_key=api_key,
             client=client,
         )
@@ -480,4 +552,4 @@ def extract_product_from_image(
             }
         )
 
-    return parsed, chosen_model
+    return parsed, used_model

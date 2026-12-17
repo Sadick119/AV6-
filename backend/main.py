@@ -34,6 +34,24 @@ load_dotenv(ENV_PATH)
 async def lifespan(_app: FastAPI):
     db.init_db()
     db.get_uploads_dir()
+    # Resume any rows left in 'extracting' state from an interrupted run
+    if extractor.get_gemini_api_key():
+        pending_rows = [r for r in db.list_records() if r.extraction_status == "extracting"]
+        for rec in pending_rows:
+            found = db.get_record_with_filename(rec.id)
+            if not found:
+                continue
+            _, stored_filename = found
+            image_path = db.get_uploads_dir() / stored_filename
+            if image_path.exists():
+                _track_background_task(
+                    _run_background_extraction(
+                        rec.id,
+                        image_path,
+                        rec.model_used or extractor.get_default_model(),
+                        high_detail=False,
+                    )
+                )
     yield
 
 
@@ -115,6 +133,7 @@ def list_records(
 
 
 _background_tasks: set[asyncio.Task[None]] = set()
+_active_record_ids: set[int] = set()
 _EXTRACTION_SEMAPHORE = asyncio.Semaphore(3)
 
 
@@ -130,45 +149,51 @@ async def _run_background_extraction(
     model: Optional[str],
     high_detail: bool = False,
 ) -> None:
-    async with _EXTRACTION_SEMAPHORE:
-        try:
-            extracted, used_model = await asyncio.to_thread(
-                extractor.extract_product_from_image,
-                image_path,
-                model=model,
-                high_detail=high_detail,
-            )
-            db.apply_extraction_result(
-                record_id,
-                product_name=extracted.product_name,
-                packaging_type=extracted.packaging_type,
-                conversion_setup=extracted.conversion_setup,
-                product_manufacturer=extracted.product_manufacturer,
-                manufacturer_confident=extracted.manufacturer_confident,
-                manufacturer_confidence_note=extracted.manufacturer_confidence_note,
-                product_quantity=extracted.product_quantity,
-                extra_details=extracted.extra_details,
-                overall_confidence=extracted.overall_confidence,
-                extraction_status="extracted",
-                extraction_error=None,
-                model_used=used_model,
-            )
-        except Exception as exc:
-            db.apply_extraction_result(
-                record_id,
-                product_name="",
-                packaging_type="",
-                conversion_setup="",
-                product_manufacturer="",
-                manufacturer_confident=False,
-                manufacturer_confidence_note="Extraction failed — verify manually or retry",
-                product_quantity="",
-                extra_details="",
-                overall_confidence="low",
-                extraction_status="failed",
-                extraction_error=str(exc),
-                model_used=(model or extractor.get_default_model()),
-            )
+    if record_id in _active_record_ids:
+        return
+    _active_record_ids.add(record_id)
+    try:
+        async with _EXTRACTION_SEMAPHORE:
+            try:
+                extracted, used_model = await asyncio.to_thread(
+                    extractor.extract_product_from_image,
+                    image_path,
+                    model=model,
+                    high_detail=high_detail,
+                )
+                db.apply_extraction_result(
+                    record_id,
+                    product_name=extracted.product_name,
+                    packaging_type=extracted.packaging_type,
+                    conversion_setup=extracted.conversion_setup,
+                    product_manufacturer=extracted.product_manufacturer,
+                    manufacturer_confident=extracted.manufacturer_confident,
+                    manufacturer_confidence_note=extracted.manufacturer_confidence_note,
+                    product_quantity=extracted.product_quantity,
+                    extra_details=extracted.extra_details,
+                    overall_confidence=extracted.overall_confidence,
+                    extraction_status="extracted",
+                    extraction_error=None,
+                    model_used=used_model,
+                )
+            except Exception as exc:
+                db.apply_extraction_result(
+                    record_id,
+                    product_name="",
+                    packaging_type="",
+                    conversion_setup="",
+                    product_manufacturer="",
+                    manufacturer_confident=False,
+                    manufacturer_confidence_note="Extraction failed — verify manually or retry",
+                    product_quantity="",
+                    extra_details="",
+                    overall_confidence="low",
+                    extraction_status="failed",
+                    extraction_error=str(exc),
+                    model_used=(model or extractor.get_default_model()),
+                )
+    finally:
+        _active_record_ids.discard(record_id)
 
 
 @app.post("/api/records/upload", response_model=list[ProductRecord])
@@ -288,10 +313,15 @@ def deduplicate_existing_records() -> dict[str, int]:
 
 @app.post("/api/records/retry-failed")
 async def retry_failed_records(model: Optional[str] = Query(default=None)) -> dict[str, int]:
-    failed = [r for r in db.list_records() if r.extraction_status == "failed"]
+    targets = [
+        r
+        for r in db.list_records()
+        if r.extraction_status == "failed"
+        or (r.extraction_status == "extracting" and r.id not in _active_record_ids)
+    ]
     chosen_model = (model or extractor.get_default_model()).strip()
     started = 0
-    for rec in failed:
+    for rec in targets:
         found = db.get_record_with_filename(rec.id)
         if not found:
             continue
