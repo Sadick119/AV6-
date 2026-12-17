@@ -125,3 +125,36 @@ class ApiKeySettingsRequest(BaseModel):
 class BulkStaffUpdateRequest(BaseModel):
     staff_data: str
     only_empty: bool = True
+
+
+class ExcelAuditRowResult(BaseModel):
+    row_number: int
+    product_name: str
+    original_manufacturer: str = ""
+    corrected_manufacturer: str = ""
+    manufacturer_action: Literal["changed", "confirmed", "unsure"] = "unsure"
+    original_packing_type: str = ""
+    corrected_packing_type: str = ""
+    original_purchase_unit: str = ""
+    corrected_purchase_unit: str = ""
+    original_conversion_setup: str = ""
+    corrected_conversion_setup: str = ""
+    original_quantity: str = ""
+    corrected_quantity: str = ""
+    changed_fields: list[str] = Field(default_factory=list)
+    audit_status: Literal["changed", "confirmed", "unsure"] = "unsure"
+    reason: str = ""
+
+
+class ExcelAuditJob(BaseModel):
+    job_id: str
+    filename: str
+    sheet_name: str
+    status: Literal["running", "completed", "failed"] = "running"
+    total_rows: int = 0
+    processed_rows: int = 0
+    changed_count: int = 0
+    confirmed_count: int = 0
+    unsure_count: int = 0
+    error: Optional[str] = None
+    rows: list[ExcelAuditRowResult] = Field(default_factory=list)

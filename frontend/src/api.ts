@@ -1,4 +1,9 @@
-import type { HealthInfo, ProductRecord, ProductRecordUpdate } from "./types";
+import type {
+  ExcelAuditJob,
+  HealthInfo,
+  ProductRecord,
+  ProductRecordUpdate,
+} from "./types";
 
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -177,4 +182,27 @@ export function getExportUrl(
   if (params.unconfident_only) qs.set("unconfident_only", "true");
   const query = qs.toString();
   return `/api/export/${format}${query ? `?${query}` : ""}`;
+}
+
+export async function startExcelAudit(
+  file: File,
+  model?: string
+): Promise<ExcelAuditJob> {
+  const form = new FormData();
+  form.append("file", file);
+  if (model) form.append("model", model);
+  const res = await fetch("/api/excel-audit", {
+    method: "POST",
+    body: form,
+  });
+  return handleJson<ExcelAuditJob>(res);
+}
+
+export async function fetchExcelAudit(jobId: string): Promise<ExcelAuditJob> {
+  const res = await fetch(`/api/excel-audit/${encodeURIComponent(jobId)}`);
+  return handleJson<ExcelAuditJob>(res);
+}
+
+export function getCorrectedExcelDownloadUrl(jobId: string): string {
+  return `/api/excel-audit/${encodeURIComponent(jobId)}/download`;
 }

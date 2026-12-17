@@ -49,3 +49,38 @@ export interface ProductRecordUpdate {
   staff_status?: StaffStatus;
   extra_details?: string;
 }
+
+export type AuditStatus = "changed" | "confirmed" | "unsure";
+
+export interface ExcelAuditRowResult {
+  row_number: number;
+  product_name: string;
+  original_manufacturer: string;
+  corrected_manufacturer: string;
+  manufacturer_action: AuditStatus;
+  original_packing_type: string;
+  corrected_packing_type: string;
+  original_purchase_unit: string;
+  corrected_purchase_unit: string;
+  original_conversion_setup: string;
+  corrected_conversion_setup: string;
+  original_quantity: string;
+  corrected_quantity: string;
+  changed_fields: string[];
+  audit_status: AuditStatus;
+  reason: string;
+}
+
+export interface ExcelAuditJob {
+  job_id: string;
+  filename: string;
+  sheet_name: string;
+  status: "running" | "completed" | "failed";
+  total_rows: number;
+  processed_rows: number;
+  changed_count: number;
+  confirmed_count: number;
+  unsure_count: number;
+  error: string | null;
+  rows: ExcelAuditRowResult[];
+}

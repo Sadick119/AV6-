@@ -24,17 +24,27 @@ import {
   clearRecords,
   deduplicateRecords,
   deleteRecord,
+  fetchExcelAudit,
   fetchHealth,
   fetchRecords,
+  getCorrectedExcelDownloadUrl,
   getExportUrl,
   reextractRecord,
   retryFailedRecords,
   saveSettings,
+  startExcelAudit,
   updateRecord,
   uploadPhotos,
   verifyManufacturers,
 } from "./api";
-import type { HealthInfo, ProductRecord, ProductRecordUpdate, StaffStatus } from "./types";
+import type {
+  AuditStatus,
+  ExcelAuditJob,
+  HealthInfo,
+  ProductRecord,
+  ProductRecordUpdate,
+  StaffStatus,
+} from "./types";
 
 interface QueuedFile {
   file: File;
@@ -96,6 +106,7 @@ function defaultPhotoIdFromName(name: string): string {
 }
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<"photos" | "excel_audit">("photos");
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [records, setRecords] = useState<ProductRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -443,17 +454,35 @@ export function App() {
             </span>
           )}
 
-          <button className="btn btn-primary" onClick={() => setShowUpload((v) => !v)}>
-            <Upload size={15} /> {showUpload ? "Hide Uploader" : "Upload Photos"}
+          <button
+            className={`btn ${activeTab === "photos" ? "btn-primary" : "btn-dark"}`}
+            onClick={() => setActiveTab("photos")}
+          >
+            <Upload size={15} /> Photo Extractor
           </button>
 
-          <a className="btn btn-dark" href={getExportUrl("csv", exportFilterParams)}>
-            <Download size={15} /> Export CSV
-          </a>
+          <button
+            className={`btn ${activeTab === "excel_audit" ? "btn-primary" : "btn-dark"}`}
+            onClick={() => setActiveTab("excel_audit")}
+          >
+            <FileSpreadsheet size={15} /> Audit Excel Sheet
+          </button>
 
-          <a className="btn btn-dark" href={getExportUrl("xlsx", exportFilterParams)}>
-            <FileSpreadsheet size={15} /> Export Product Master (.xlsx)
-          </a>
+          {activeTab === "photos" && (
+            <>
+              <button className="btn btn-dark" onClick={() => setShowUpload((v) => !v)}>
+                <Upload size={15} /> {showUpload ? "Hide Uploader" : "Upload Photos"}
+              </button>
+
+              <a className="btn btn-dark" href={getExportUrl("csv", exportFilterParams)}>
+                <Download size={15} /> Export CSV
+              </a>
+
+              <a className="btn btn-dark" href={getExportUrl("xlsx", exportFilterParams)}>
+                <FileSpreadsheet size={15} /> Export Product Master (.xlsx)
+              </a>
+            </>
+          )}
 
           <button className="btn btn-dark" onClick={() => setShowSettings(true)}>
             <Settings size={15} /> Settings
@@ -506,7 +535,21 @@ export function App() {
           </div>
         )}
 
-        <section className="stats-grid">
+        {activeTab === "excel_audit" ? (
+          <ExcelAuditPanel
+            defaultModel={selectedModel}
+            models={
+              health?.available_models ?? [
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-4-carbon",
+              ]
+            }
+          />
+        ) : (
+          <>
+            <section className="stats-grid">
           <div className="stat-card">
             <div className="stat-label">Total Products</div>
             <div className="stat-value">{stats.total}</div>
@@ -933,6 +976,8 @@ export function App() {
             )}
           </div>
         </section>
+          </>
+        )}
       </main>
 
       {inspectedRecord && (
@@ -1630,6 +1675,319 @@ function SettingsModal({ health, onClose, onSaved }: SettingsModalProps) {
         </div>
       </form>
     </div>
+  );
+}
+
+interface ExcelAuditPanelProps {
+  defaultModel: string;
+  models: string[];
+}
+
+function ExcelAuditPanel({ defaultModel, models }: ExcelAuditPanelProps) {
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [auditModel, setAuditModel] = useState(defaultModel);
+  const [job, setJob] = useState<ExcelAuditJob | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [filterStatus, setFilterStatus] = useState<"" | AuditStatus>("");
+  const [dragActive, setDragActive] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setAuditModel(defaultModel);
+  }, [defaultModel]);
+
+  useEffect(() => {
+    if (!job || job.status !== "running") return;
+    const timer = window.setInterval(async () => {
+      try {
+        const latest = await fetchExcelAudit(job.job_id);
+        setJob(latest);
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "Failed to check audit status.");
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [job]);
+
+  const handleStartAudit = async () => {
+    if (!selectedFile) return;
+    setUploading(true);
+    setErr(null);
+    setFilterStatus("");
+    try {
+      const started = await startExcelAudit(selectedFile, auditModel);
+      setJob(started);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to start Excel audit.");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const filteredRows = useMemo(() => {
+    if (!job) return [];
+    const rows = job.rows;
+    if (!filterStatus) return rows;
+    return rows.filter((r) => r.audit_status === filterStatus);
+  }, [job, filterStatus]);
+
+  return (
+    <>
+      <section className="card">
+        <div className="card-header">
+          <h2 className="card-title">
+            <FileSpreadsheet size={18} color="#0f766e" /> Audit &amp; Correct Excel Sheet
+          </h2>
+          {job && job.status === "completed" && (
+            <a className="btn btn-primary" href={getCorrectedExcelDownloadUrl(job.job_id)}>
+              <Download size={15} /> Download Corrected Excel (.xlsx)
+            </a>
+          )}
+        </div>
+
+        <div className="upload-body">
+          <div
+            style={{
+              padding: "10px 14px",
+              borderRadius: 10,
+              background: "#f0fdfa",
+              border: "1px solid #99f6e4",
+              color: "#115e59",
+              fontSize: 13,
+            }}
+          >
+            <strong>How it works:</strong> Upload your Excel sheet (<code>.xlsx</code>). Using each
+            row&apos;s <strong>Product Name</strong> and live web search, the app checks{" "}
+            <strong>Product Manufacturer</strong> and packaging units.{" "}
+            <strong>If sure an entry is wrong</strong>, it corrects it in a separate downloadable
+            Excel sheet and highlights what changed. <strong>If unsure</strong>, it leaves your
+            original value untouched.
+          </div>
+
+          {err && <div className="error-banner">{err}</div>}
+
+          <div
+            className={`dropzone ${dragActive ? "active" : ""}`}
+            onClick={() => inputRef.current?.click()}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              const f = e.dataTransfer.files?.[0];
+              if (f) setSelectedFile(f);
+            }}
+          >
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".xlsx,.xlsm"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) setSelectedFile(f);
+                e.target.value = "";
+              }}
+            />
+            <FileSpreadsheet size={28} color="#0f766e" />
+            <div className="dropzone-title">
+              {selectedFile
+                ? `Selected: ${selectedFile.name}`
+                : "Drop your Product Master .xlsx file here, or click to choose"}
+            </div>
+            <p className="dropzone-sub">
+              Works with your Product Master template (Row 3 headers) or standard Row 1 Excel
+              sheets.
+            </p>
+          </div>
+
+          <div className="upload-options" style={{ gridTemplateColumns: "1fr auto" }}>
+            <div className="field">
+              <label>Verification AI Model</label>
+              <select
+                className="select"
+                value={auditModel}
+                onChange={(e) => setAuditModel(e.target.value)}
+              >
+                {models.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!selectedFile || uploading || job?.status === "running"}
+                onClick={() => void handleStartAudit()}
+              >
+                <Sparkles size={15} />
+                {uploading
+                  ? "Starting Audit..."
+                  : job?.status === "running"
+                  ? `Auditing (${job.processed_rows}/${job.total_rows})...`
+                  : "Verify & Correct Excel"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {job && (
+        <>
+          <section className="stats-grid">
+            <div className="stat-card">
+              <div className="stat-label">Rows Checked</div>
+              <div className="stat-value">
+                {job.processed_rows} / {job.total_rows}
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Changed (Corrected)</div>
+              <div className="stat-value" style={{ color: "#15803d" }}>
+                {job.changed_count}
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Confirmed Correct</div>
+              <div className="stat-value" style={{ color: "#0f766e" }}>
+                {job.confirmed_count}
+              </div>
+            </div>
+            <div className="stat-card warn">
+              <div className="stat-label">Unsure (Kept As-Is)</div>
+              <div className="stat-value" style={{ color: "#b45309" }}>
+                {job.unsure_count}
+              </div>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="toolbar">
+              <div className="toolbar-left">
+                <div className="filter-pills">
+                  <button
+                    className={`pill-btn ${filterStatus === "" ? "active" : ""}`}
+                    onClick={() => setFilterStatus("")}
+                  >
+                    All ({job.rows.length})
+                  </button>
+                  <button
+                    className={`pill-btn ${filterStatus === "changed" ? "active" : ""}`}
+                    onClick={() =>
+                      setFilterStatus((s) => (s === "changed" ? "" : "changed"))
+                    }
+                  >
+                    Changed ({job.changed_count})
+                  </button>
+                  <button
+                    className={`pill-btn ${filterStatus === "unsure" ? "active" : ""}`}
+                    onClick={() =>
+                      setFilterStatus((s) => (s === "unsure" ? "" : "unsure"))
+                    }
+                  >
+                    Unsure — Kept As-Is ({job.unsure_count})
+                  </button>
+                  <button
+                    className={`pill-btn ${filterStatus === "confirmed" ? "active" : ""}`}
+                    onClick={() =>
+                      setFilterStatus((s) => (s === "confirmed" ? "" : "confirmed"))
+                    }
+                  >
+                    Confirmed ({job.confirmed_count})
+                  </button>
+                </div>
+              </div>
+
+              {job.status === "completed" && (
+                <a className="btn btn-primary" href={getCorrectedExcelDownloadUrl(job.job_id)}>
+                  <Download size={15} /> Download Corrected Excel (.xlsx)
+                </a>
+              )}
+            </div>
+
+            {job.status === "failed" && (
+              <div className="error-banner" style={{ margin: 14 }}>
+                Excel audit failed: {job.error || "Unknown error"}
+              </div>
+            )}
+
+            <div className="table-wrap">
+              <table className="product-table">
+                <thead>
+                  <tr>
+                    <th className="th-green">Excel Row</th>
+                    <th className="th-green">Product Name</th>
+                    <th className="th-green">Original Manufacturer</th>
+                    <th className="th-gold">Corrected Manufacturer</th>
+                    <th className="th-green">Unit / Conversion Check</th>
+                    <th className="th-gold">Status</th>
+                    <th>Change Details / Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredRows.map((row) => (
+                    <tr key={row.row_number}>
+                      <td style={{ fontWeight: 700, textAlign: "center" }}>{row.row_number}</td>
+                      <td style={{ fontWeight: 600 }}>{row.product_name}</td>
+                      <td>{row.original_manufacturer || "—"}</td>
+                      <td
+                        style={{
+                          fontWeight: 700,
+                          background:
+                            row.manufacturer_action === "changed" ? "#dcfce7" : undefined,
+                          color: row.manufacturer_action === "changed" ? "#166534" : undefined,
+                        }}
+                      >
+                        {row.corrected_manufacturer || "—"}
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        {row.corrected_purchase_unit !== row.original_purchase_unit && (
+                          <div>
+                            Purchase Unit: <s>{row.original_purchase_unit || "EMPTY"}</s> →{" "}
+                            <strong>{row.corrected_purchase_unit}</strong>
+                          </div>
+                        )}
+                        {row.corrected_conversion_setup !== row.original_conversion_setup && (
+                          <div>
+                            Conversion: <s>{row.original_conversion_setup || "EMPTY"}</s> →{" "}
+                            <strong>{row.corrected_conversion_setup}</strong>
+                          </div>
+                        )}
+                        {row.corrected_purchase_unit === row.original_purchase_unit &&
+                          row.corrected_conversion_setup === row.original_conversion_setup && (
+                            <span style={{ color: "#64748b" }}>No unit changes</span>
+                          )}
+                      </td>
+                      <td>
+                        {row.audit_status === "changed" ? (
+                          <span className="badge badge-green">
+                            CHANGED ({row.changed_fields.join(", ")})
+                          </span>
+                        ) : row.audit_status === "confirmed" ? (
+                          <span className="badge badge-blue">CONFIRMED</span>
+                        ) : (
+                          <span className="badge badge-amber">UNSURE — KEPT AS IS</span>
+                        )}
+                      </td>
+                      <td style={{ fontSize: 12, color: "#334155", maxWidth: 360 }}>
+                        {row.reason}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </>
   );
 }
 

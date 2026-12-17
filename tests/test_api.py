@@ -434,3 +434,105 @@ def test_lifespan_resumes_stuck_extracting_rows(
         assert rows[0]["id"] == rec.id
         assert rows[0]["extraction_status"] == "extracted"
         assert rows[0]["product_name"] == "RESUMED ITEM 500MG"
+
+
+def test_excel_audit_corrects_sure_errors_and_keeps_unsure(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Accra Team"
+    ws["B1"] = "CAP"
+    ws.append([])  # row 2
+    headers = [
+        "Sr No",
+        "Product Name",
+        "Reference Photo (click to open)",
+        "Packing Type",
+        "Purchase Unit",
+        "Conversion setup",
+        "Product Manufacturer",
+        "Packing Each Qty",
+        "Data Fill by Staff",
+    ]
+    for c_idx, h in enumerate(headers, start=1):
+        ws.cell(row=3, column=c_idx, value=h)
+
+    rows_in = [
+        [1, "YAZZ HEAVY FLOW SANITARY PAD 12S", "IMG_1", "PACK", "PACK", "PIECE", "YAZZ", 12, "ERIC"],
+        [2, "OBSCURE LOTION 200ML", "IMG_2", "BOTTLE", "BOTTLE", "BOTTLE", "ACME CARE", 1, "ERIC"],
+        [3, "PANADOL EXTRA 500MG TABLETS", "IMG_3", "BOX", "PACK", "TABLET", "GSK", 24, "ERIC"],
+    ]
+    for r_idx, vals in enumerate(rows_in, start=4):
+        for c_idx, v in enumerate(vals, start=1):
+            ws.cell(row=r_idx, column=c_idx, value=v)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        extractor,
+        "search_web_snippets",
+        lambda q, max_results=5: ["Search snippet result"],
+    )
+
+    class FakeResp:
+        def __init__(self, text: str) -> None:
+            self.output_text = text
+
+    class FakeInteractions:
+        @staticmethod
+        def create(**kwargs):
+            prompt = kwargs["input"]
+            if "YAZZ HEAVY FLOW" in prompt:
+                return FakeResp(
+                    '{"status": "changed", "corrected_manufacturer": "LEXTA GHANA LIMITED", "corrected_conversion_setup": null, "reason": "Yazz is manufactured by Lexta Ghana Limited"}'
+                )
+            if "OBSCURE LOTION" in prompt:
+                return FakeResp(
+                    '{"status": "unsure", "corrected_manufacturer": null, "corrected_conversion_setup": null, "reason": "No clear manufacturer in search results"}'
+                )
+            return FakeResp(
+                '{"status": "confirmed", "corrected_manufacturer": null, "corrected_conversion_setup": null, "reason": "GSK confirmed as Panadol manufacturer"}'
+            )
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    monkeypatch.setattr(extractor, "_get_client", lambda key: FakeClient())
+
+    start_res = client.post(
+        "/api/excel-audit",
+        files={
+            "file": (
+                "Product_Master.xlsx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"background": "false"},
+    )
+    assert start_res.status_code == 200
+    job = start_res.json()
+    assert job["status"] == "completed"
+    assert job["total_rows"] == 3
+    assert job["changed_count"] == 2  # row 4 (mfg) + row 6 (purchase unit)
+    assert job["unsure_count"] == 1  # row 5 kept as-is
+
+    dl_res = client.get(f"/api/excel-audit/{job['job_id']}/download")
+    assert dl_res.status_code == 200
+    out_wb = load_workbook(io.BytesIO(dl_res.content))
+    assert "AI Change Log" in out_wb.sheetnames
+    out_ws = out_wb["Accra Team"]
+    # Row 4: YAZZ corrected to LEXTA GHANA LIMITED
+    assert out_ws.cell(row=4, column=7).value == "LEXTA GHANA LIMITED"
+    assert "CHANGED" in str(out_ws.cell(row=4, column=10).value)
+    # Row 5: Unsure -> ACME CARE kept untouched!
+    assert out_ws.cell(row=5, column=7).value == "ACME CARE"
+    assert "UNSURE" in str(out_ws.cell(row=5, column=10).value)
+    # Row 6: GSK confirmed, Purchase Unit corrected from PACK to BOX
+    assert out_ws.cell(row=6, column=7).value == "GSK"
+    assert out_ws.cell(row=6, column=5).value == "BOX"

@@ -16,10 +16,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from backend import db, exporter, extractor
+from backend import db, excel_auditor, exporter, extractor
 from backend.models import (
     ApiKeySettingsRequest,
     BulkStaffUpdateRequest,
+    ExcelAuditJob,
+    ExcelAuditRowResult,
     ProductRecord,
     ProductRecordUpdate,
 )
@@ -569,6 +571,139 @@ def export_xlsx(
         content=payload,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="Product_Master.xlsx"'},
+    )
+
+
+_excel_audit_jobs: dict[str, ExcelAuditJob] = {}
+_excel_audit_files: dict[str, Path] = {}
+
+
+def _get_audits_dir() -> Path:
+    d = db.get_data_dir() / "audits"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+async def _run_excel_audit_job(
+    job_id: str,
+    raw_bytes: bytes,
+    sheet_name: str,
+    header_row: int,
+    col_map: dict[str, int],
+    parsed_rows: list[dict[str, object]],
+    model: Optional[str],
+) -> None:
+    job = _excel_audit_jobs[job_id]
+    results_by_index: list[Optional[ExcelAuditRowResult]] = [None] * len(parsed_rows)
+    sem = asyncio.Semaphore(3)
+
+    async def process_row(idx: int, row_data: dict[str, object]) -> None:
+        async with sem:
+            res = await asyncio.to_thread(
+                excel_auditor.audit_excel_row,
+                row_data,
+                model=model,
+            )
+            results_by_index[idx] = res
+            job.processed_rows += 1
+            if res.audit_status == "changed":
+                job.changed_count += 1
+            elif res.audit_status == "confirmed":
+                job.confirmed_count += 1
+            else:
+                job.unsure_count += 1
+            job.rows = [r for r in results_by_index if r is not None]
+
+    try:
+        await asyncio.gather(*(process_row(i, r) for i, r in enumerate(parsed_rows)))
+        final_rows = [r for r in results_by_index if r is not None]
+        corrected_bytes = await asyncio.to_thread(
+            excel_auditor.build_corrected_excel,
+            raw_bytes,
+            sheet_name,
+            header_row,
+            col_map,
+            final_rows,
+        )
+        out_path = _get_audits_dir() / f"{job_id}_corrected.xlsx"
+        out_path.write_bytes(corrected_bytes)
+        _excel_audit_files[job_id] = out_path
+        job.rows = final_rows
+        job.status = "completed"
+    except Exception as exc:
+        job.status = "failed"
+        job.error = str(exc)
+
+
+@app.post("/api/excel-audit", response_model=ExcelAuditJob)
+async def start_excel_audit(
+    file: UploadFile = File(...),
+    model: Optional[str] = Form(default=None),
+    background: bool = Form(default=True),
+) -> ExcelAuditJob:
+    orig_name = file.filename or "Product_Master.xlsx"
+    if not orig_name.lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a valid .xlsx Excel file.",
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded Excel file is empty.")
+
+    try:
+        sheet_name, header_row, col_map, parsed_rows = excel_auditor.detect_sheet_and_columns(
+            raw_bytes
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_id = uuid.uuid4().hex
+    job = ExcelAuditJob(
+        job_id=job_id,
+        filename=orig_name,
+        sheet_name=sheet_name,
+        status="running",
+        total_rows=len(parsed_rows),
+    )
+    _excel_audit_jobs[job_id] = job
+    chosen_model = (model or extractor.get_default_model()).strip()
+
+    if background:
+        _track_background_task(
+            _run_excel_audit_job(
+                job_id, raw_bytes, sheet_name, header_row, col_map, parsed_rows, chosen_model
+            )
+        )
+    else:
+        await _run_excel_audit_job(
+            job_id, raw_bytes, sheet_name, header_row, col_map, parsed_rows, chosen_model
+        )
+
+    return job
+
+
+@app.get("/api/excel-audit/{job_id}", response_model=ExcelAuditJob)
+def get_excel_audit_status(job_id: str) -> ExcelAuditJob:
+    job = _excel_audit_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Excel audit job not found.")
+    return job
+
+
+@app.get("/api/excel-audit/{job_id}/download")
+def download_corrected_excel(job_id: str) -> Response:
+    job = _excel_audit_jobs.get(job_id)
+    out_path = _excel_audit_files.get(job_id)
+    if job is None or out_path is None or not out_path.exists():
+        raise HTTPException(status_code=404, detail="Corrected Excel file is not ready yet.")
+    stem = Path(job.filename).stem
+    download_name = f"{stem}_corrected.xlsx"
+    return Response(
+        content=out_path.read_bytes(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
     )
 
 
